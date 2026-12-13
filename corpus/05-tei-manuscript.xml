@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TEI>
+  <teiHeader><fileDesc><titleStmt><title>Chronicle Fragment</title></titleStmt></fileDesc></teiHeader>
+  <text><body><p>In the year <date when="1999">1999</date>, <hi rend="italic">XSLT 1.0</hi> became a W3C Recommendation.</p></body></text>
+</TEI>

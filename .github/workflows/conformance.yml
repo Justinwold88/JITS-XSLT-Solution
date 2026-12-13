@@ -36,10 +36,10 @@ jobs:
             --suite-dir conformance-suite/w3c-xslt \
             --engine target/release/jits-xslt \
             --out dashboard/dist/conformance.json
-      - name: Run libxslt differential harness
+      - name: Run libxslt differential harness on real-world corpus
         run: |
           python3 scripts/diff_libxslt.py \
-            --corpus-dir tests/fixtures \
+            --corpus-dir corpus \
             --engine target/release/jits-xslt \
             --out dashboard/dist/differential.json
       - name: Generate static dashboard HTML

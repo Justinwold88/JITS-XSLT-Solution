@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog>
+  <book category="rust"><title>Rust Atomics</title></book>
+  <book category="xml"><title>XSLT Programmer's Reference</title></book>
+  <book category="rust"><title>Programming Rust</title></book>
+  <book category="xml"><title>DocBook Guide</title></book>
+</catalog>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<article>
+  <title>Memory-Safe XML Processing</title>
+  <section>
+    <title>Introduction</title>
+    <para>XML pipelines still power publishing and feeds.</para>
+    <note><para>External entities are disabled by default.</para></note>
+  </section>
+  <section>
+    <title>Design</title>
+    <para>Arena allocation eliminates pointer cycles.</para>
+  </section>
+</article>
