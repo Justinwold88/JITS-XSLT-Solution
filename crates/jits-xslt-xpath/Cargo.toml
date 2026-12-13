@@ -8,7 +8,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
-[dependencies]
+# No [dependencies]: the parser is plain Rust. The tree crate is only used by
+# the corpus test in tests/parser.rs, to read real stylesheets.
+[dev-dependencies]
 jits-xslt-tree.workspace = true
 
 [lints]
