@@ -1,16 +1,40 @@
 //! Memory-safe XPath 1.0 expression parser for `JITS-XSLT-Solution`.
 //!
-//! Update 2 of Step 2.3: source spans, error types, security limits, the
-//! unabbreviated XPath 1.0 AST, and the §3.7 context-sensitive lexer.
+//! [`parse`] turns an expression such as `book[@id = $id]/title` into an
+//! [`Expr`] tree in two stages:
+//!
+//! 1. [`lexer`] splits the text into tokens. It applies the XPath 1.0 §3.7
+//!    rules that decide whether `*`, `and`, `or`, `div` and `mod` are
+//!    operators or names, and whether a name is an axis, a node type test, a
+//!    function or a name test.
+//! 2. The parser builds the tree by recursive descent, one function per
+//!    precedence level, and expands every abbreviation (§2.5): `@x` becomes
+//!    `attribute::x`, `//` becomes `/descendant-or-self::node()/`, and so on.
+//!
+//! [`XPathLimits`] bounds the input length and the nesting depth, so hostile
+//! input gets an error instead of exhausting memory or the stack. Evaluation
+//! comes in a later step.
+//!
+//! ```
+//! use jits_xslt_xpath::parse;
+//!
+//! let expr = parse("//item[@id = '1']").unwrap();
+//! assert_eq!(
+//!     expr.to_string(),
+//!     "/descendant-or-self::node()/child::item[(attribute::id = '1')]"
+//! );
+//! ```
 
 #![forbid(unsafe_code)]
 
 pub mod ast;
 mod error;
 pub mod lexer;
+mod parser;
 
 pub use ast::{Axis, BinaryOp, Expr, LocationPath, NodeTest, QName, Step};
 pub use error::{Span, XPathError};
+pub use parser::{parse, parse_with_limits};
 
 /// Bounds that keep parsing cheap on hostile input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +65,58 @@ impl Default for XPathLimits {
     }
 }
 
+/// A parsed expression together with its source text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledExpr {
+    source: String,
+    expr: Expr,
+}
+
+impl CompiledExpr {
+    /// Parses an XPath 1.0 expression with [`XPathLimits::secure_defaults`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`XPathError`] that [`parse`] returns.
+    pub fn compile(source: &str) -> Result<Self, XPathError> {
+        let expr = parse(source)?;
+        Ok(Self {
+            source: source.to_owned(),
+            expr,
+        })
+    }
+
+    /// Returns the original expression text.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Returns the parsed expression tree.
+    #[must_use]
+    pub fn expr(&self) -> &Expr {
+        &self.expr
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_keeps_the_source_and_the_tree() {
+        let compiled = CompiledExpr::compile("/root/item").unwrap();
+        assert_eq!(compiled.source(), "/root/item");
+        assert_eq!(compiled.expr().to_string(), "/child::root/child::item");
+    }
+
+    #[test]
+    fn compile_reports_syntax_errors() {
+        assert!(matches!(
+            CompiledExpr::compile("/root/"),
+            Err(XPathError::UnexpectedToken { .. })
+        ));
+    }
 
     #[test]
     fn secure_defaults_match_the_plan() {
