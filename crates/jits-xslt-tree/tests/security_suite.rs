@@ -1,27 +1,15 @@
 //! Adversarial XML security suite for `jits-xslt-tree`.
 //!
-//! Runs every hostile payload in `tests/security/xml/` against the active `XmlParser`
-//! implementation and verifies clean rejection with zero panics.
+//! Runs every hostile payload in `tests/security/xml/` against the real
+//! `XmlRsParser` with secure defaults and verifies a clean, typed rejection
+//! with zero panics.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::path::PathBuf;
 
-use jits_xslt_tree::{Document, TreeError, XmlParser};
-
-/// Temporary Phase 1 placeholder parser.
-///
-/// TODO(step-2.2): Replace with `QuickXmlParser::with_secure_defaults()` and assert
-/// `!matches!(result, Err(TreeError::NotImplemented))` so every hostile payload is
-/// verified against real hardening errors.
-struct Phase1StubParser;
-
-impl XmlParser for Phase1StubParser {
-    fn parse(&self, _xml: &str) -> Result<Document, TreeError> {
-        Err(TreeError::NotImplemented)
-    }
-}
+use jits_xslt_tree::{TreeError, XmlParser, XmlRsParser};
 
 fn security_fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -30,6 +18,22 @@ fn security_fixture_dir() -> PathBuf {
         .join("tests")
         .join("security")
         .join("xml")
+}
+
+/// The kind of rejection each fixture must produce.
+fn expected_rejection(file_name: &str, err: &TreeError) -> bool {
+    match file_name {
+        "01-xxe-system.xml" => matches!(err, TreeError::ExternalEntityForbidden(_)),
+        "02-xxe-public.xml" => matches!(err, TreeError::ExternalDtdForbidden(_)),
+        "03-billion-laughs.xml" | "04-quadratic-blowup.xml" | "05-deep-nesting.xml" => {
+            matches!(err, TreeError::LimitExceeded(_))
+        }
+        // Well-formedness violations, reported with a position.
+        _ => matches!(
+            err,
+            TreeError::ParseError { .. } | TreeError::DuplicateAttribute(_)
+        ),
+    }
 }
 
 #[test]
@@ -48,14 +52,27 @@ fn hostile_xml_fixtures_are_rejected_without_panic() {
         fixtures.len()
     );
 
-    let parser = Phase1StubParser;
+    let parser = XmlRsParser::with_secure_defaults();
     for fixture in fixtures {
+        let name = fixture.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let payload = fs::read_to_string(&fixture).expect("fixture must be valid UTF-8");
         let result = parser.parse(&payload);
         assert!(
-            result.is_err(),
-            "hostile XML fixture '{}' must be rejected",
-            fixture.display()
+            !matches!(result, Err(TreeError::NotImplemented)),
+            "'{name}' hit a stub parser instead of real hardening"
+        );
+        let err = match result {
+            Ok(_) => panic!("hostile XML fixture '{name}' must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            expected_rejection(name, &err),
+            "'{name}' was rejected for the wrong reason: {err}"
+        );
+        // The byte-oriented entry point must be just as strict.
+        assert!(
+            parser.parse_bytes(payload.as_bytes()).is_err(),
+            "'{name}' must be rejected by parse_bytes too"
         );
     }
 }

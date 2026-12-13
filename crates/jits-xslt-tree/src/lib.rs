@@ -4,26 +4,32 @@
 //! by [`NodeId`]s in pre-order, so comparing two `NodeId`s compares document
 //! order (ADR-0001). Element, attribute, prefix, and namespace names are
 //! interned as [`Symbol`]s (ADR-0003). Build documents with
-//! [`DocumentBuilder`]; from Step 2.2, an [`XmlParser`] drives the builder.
+//! [`DocumentBuilder`], or parse XML with [`XmlRsParser`], which drives the
+//! builder from the `xml` crate (ADR-0002) under [`ParserLimits`] (ADR-0004).
 
 #![forbid(unsafe_code)]
 
 mod builder;
 mod document;
+pub mod dtd;
 mod interner;
 mod node;
+pub mod parser;
 
 use std::fmt;
 
 pub use builder::DocumentBuilder;
 pub use document::{Ancestors, Children, Document};
+pub use dtd::{AttributeDecl, AttributeDefault, AttributeType, Dtd, UnparsedEntity};
 pub use interner::{Interner, Symbol, XMLNS_NAMESPACE_URI, XML_NAMESPACE_URI};
 pub use node::{NodeData, NodeId, NodeKind, NodeRange, QName};
+pub use parser::{ParserLimits, XmlRsParser, MAX_ENTITY_EXPANSION_DEPTH};
 
 /// Errors returned while building or parsing a [`Document`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeError {
-    /// Placeholder error until Phase 2 parser integration is implemented.
+    /// The parser is a stub. No parser in this crate returns it any more;
+    /// it remains for placeholder parsers in tests and fuzz harnesses.
     NotImplemented,
     /// Input exceeded configured security limits.
     LimitExceeded(&'static str),
@@ -38,6 +44,26 @@ pub enum TreeError {
     /// Builder events arrived in an impossible order (for example an
     /// unmatched end tag).
     MalformedTree(&'static str),
+    /// The input is not well-formed XML.
+    ParseError {
+        /// 1-based line of the error.
+        line: u64,
+        /// 1-based column of the error.
+        col: u64,
+        /// What the parser found wrong.
+        message: String,
+    },
+    /// The DTD declares an external parsed entity (`<!ENTITY x SYSTEM "...">`).
+    /// These are never loaded (XXE protection), so the document is rejected
+    /// rather than silently parsed with the entity's text missing.
+    ExternalEntityForbidden(String),
+    /// The DOCTYPE names an external DTD subset (`SYSTEM` or `PUBLIC`). It is
+    /// never fetched, and the document is rejected (ADR-0002). Holds the
+    /// system identifier.
+    ExternalDtdForbidden(String),
+    /// The DTD uses a feature this crate does not support, such as parameter
+    /// entities, or is malformed.
+    UnsupportedDtd(String),
 }
 
 impl fmt::Display for TreeError {
@@ -52,6 +78,16 @@ impl fmt::Display for TreeError {
             }
             Self::InvalidName(name) => write!(f, "invalid XML name '{name}'"),
             Self::MalformedTree(msg) => write!(f, "malformed tree: {msg}"),
+            Self::ParseError { line, col, message } => {
+                write!(f, "XML parse error at {line}:{col}: {message}")
+            }
+            Self::ExternalEntityForbidden(name) => {
+                write!(f, "external entity '{name}' is forbidden")
+            }
+            Self::ExternalDtdForbidden(system_id) => {
+                write!(f, "external DTD '{system_id}' is forbidden")
+            }
+            Self::UnsupportedDtd(msg) => write!(f, "unsupported DTD: {msg}"),
         }
     }
 }
