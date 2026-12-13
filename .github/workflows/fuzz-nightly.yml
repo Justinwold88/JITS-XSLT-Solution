@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_xml, parse_xpath, compile_xslt]
+        target: [parse_xml, parse_xpath, eval_xpath, compile_xslt]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly

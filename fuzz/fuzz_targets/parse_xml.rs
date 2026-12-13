@@ -9,7 +9,11 @@ fn walk(doc: &Document) {
     let mut text_len = 0usize;
     for id in doc.all_nodes() {
         let _ = (doc.parent(id), doc.prev_sibling(id), doc.next_sibling(id));
-        let _ = (doc.local_name(id), doc.namespace_uri(id), doc.qualified_name(id));
+        let _ = (
+            doc.local_name(id),
+            doc.namespace_uri(id),
+            doc.qualified_name(id),
+        );
         assert!(doc.children(id).all(|c| doc.parent(c) == Some(id)));
         assert!(doc
             .attributes(id)

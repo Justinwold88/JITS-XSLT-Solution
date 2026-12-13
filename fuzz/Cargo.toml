@@ -28,6 +28,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "eval_xpath"
+path = "fuzz_targets/eval_xpath.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "compile_xslt"
 path = "fuzz_targets/compile_xslt.rs"
 test = false
