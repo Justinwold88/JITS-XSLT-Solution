@@ -1,4 +1,4 @@
-//! Memory-safe XPath 1.0 expression parser for `JITS-XSLT-Solution`.
+//! Memory-safe XPath 1.0 parser and evaluator for `JITS-XSLT-Solution`.
 //!
 //! [`parse`] turns an expression such as `book[@id = $id]/title` into an
 //! [`Expr`] tree in two stages:
@@ -11,18 +11,30 @@
 //!    precedence level, and expands every abbreviation (§2.5): `@x` becomes
 //!    `attribute::x`, `//` becomes `/descendant-or-self::node()/`, and so on.
 //!
-//! [`XPathLimits`] bounds the input length and the nesting depth, so hostile
-//! input gets an error instead of exhausting memory or the stack. Evaluation
-//! comes in a later step.
+//! [`evaluate`] then computes the expression's [`Value`] against a
+//! [`Context`]: a [`jits_xslt_tree::Document`], a context node, position and
+//! size, and the namespaces, variables and functions in scope. The 13 axes
+//! and the node tests are in [`axes`]. Functions plug in through
+//! [`FunctionResolver`]; this crate has no built-in functions yet.
+//!
+//! [`XPathLimits`] bounds the input length and the nesting depth of parsing,
+//! and [`EvalLimits`] bounds the work and memory of evaluation, so hostile
+//! input gets an error instead of exhausting memory, time or the stack.
 //!
 //! ```
-//! use jits_xslt_xpath::parse;
+//! use jits_xslt_tree::{XmlParser, XmlRsParser};
+//! use jits_xslt_xpath::{evaluate, parse, Context};
 //!
-//! let expr = parse("//item[@id = '1']").unwrap();
+//! let expr = parse("//item[@id = '2']/@name").unwrap();
 //! assert_eq!(
 //!     expr.to_string(),
-//!     "/descendant-or-self::node()/child::item[(attribute::id = '1')]"
+//!     "/descendant-or-self::node()/child::item[(attribute::id = '2')]/attribute::name"
 //! );
+//!
+//! let xml = "<list><item id='1' name='one'/><item id='2' name='two'/></list>";
+//! let doc = XmlRsParser::with_secure_defaults().parse(xml).unwrap();
+//! let value = evaluate(&expr, &Context::new(&doc)).unwrap();
+//! assert_eq!(value.to_string(&doc), "two");
 //! ```
 
 #![forbid(unsafe_code)]
@@ -31,6 +43,7 @@ pub mod ast;
 pub mod axes;
 mod context;
 mod error;
+mod eval;
 pub mod lexer;
 mod parser;
 mod value;
@@ -41,10 +54,12 @@ pub use context::{
     NativeFn, NativeFunction, VariableResolver, Variables, XPathFunction,
 };
 pub use error::{Span, XPathError};
+pub use eval::evaluate;
 pub use parser::{parse, parse_with_limits};
 pub use value::Value;
 
-/// Bounds that keep parsing cheap on hostile input.
+/// Bounds that keep parsing cheap on hostile input. [`EvalLimits`] does the
+/// same for evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XPathLimits {
     /// Longest expression accepted, in bytes. Checked before any scanning.
@@ -104,6 +119,15 @@ impl CompiledExpr {
     #[must_use]
     pub fn expr(&self) -> &Expr {
         &self.expr
+    }
+
+    /// Evaluates the expression against `ctx`. See [`evaluate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`XPathError`] that [`evaluate`] returns.
+    pub fn evaluate(&self, ctx: &Context<'_>) -> Result<Value, XPathError> {
+        evaluate(&self.expr, ctx)
     }
 }
 

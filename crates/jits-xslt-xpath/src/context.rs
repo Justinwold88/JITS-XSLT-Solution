@@ -306,7 +306,6 @@ pub(crate) struct Usage {
 /// One level of nesting in the evaluation in progress, given back when it is
 /// dropped, so the depth comes back down on every path out of a function,
 /// errors included.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct Level<'a> {
     usage: Option<&'a Usage>,
@@ -325,6 +324,21 @@ impl Drop for Level<'_> {
 /// namespaces, variables and functions in scope, and the limits.
 ///
 /// A `Context` is a handful of references and numbers, so it is `Copy`.
+/// Build one with [`Context::new`] and the `with_` methods:
+///
+/// ```
+/// use jits_xslt_tree::{XmlParser, XmlRsParser};
+/// use jits_xslt_xpath::{evaluate, parse, Context, Value, Variables};
+///
+/// let doc = XmlRsParser::with_secure_defaults().parse("<a><b/><b/></a>").unwrap();
+/// let mut variables = Variables::new();
+/// variables.insert("n", Value::Number(2.0));
+/// let ctx = Context::new(&doc).with_variables(&variables);
+///
+/// let expr = parse("/a/b[$n]").unwrap();
+/// let Value::NodeSet(nodes) = evaluate(&expr, &ctx).unwrap() else { panic!() };
+/// assert_eq!(nodes.len(), 1);
+/// ```
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
     document: &'a Document,
@@ -518,7 +532,6 @@ impl<'a> Context<'a> {
     }
 
     /// The namespace resolver, for preparing node tests.
-    #[allow(dead_code)]
     pub(crate) fn namespace_resolver(&self) -> &'a dyn NamespaceResolver {
         self.namespaces
     }
@@ -526,7 +539,6 @@ impl<'a> Context<'a> {
     /// The same context with another focus, for predicates. (It takes
     /// `&self`, not `self` like the public `with_` methods, so the evaluator
     /// does not keep a copy of the whole context in its stack frame.)
-    #[allow(dead_code)]
     pub(crate) fn with_focus(&self, node: NodeId, position: usize, size: usize) -> Self {
         Self {
             node,
@@ -539,7 +551,6 @@ impl<'a> Context<'a> {
     /// This context, counting in `usage` unless it already counts for an
     /// evaluation in progress (a function that evaluates another expression
     /// keeps the caller's count and depth).
-    #[allow(dead_code)]
     pub(crate) fn counting_in<'b>(&self, usage: &'b Usage) -> Context<'b>
     where
         'a: 'b,
@@ -553,7 +564,6 @@ impl<'a> Context<'a> {
     /// Starts evaluating something nested: one step, and one level deeper
     /// until the returned [`Level`] is dropped. On an error nothing has
     /// changed but the step count.
-    #[allow(dead_code)]
     pub(crate) fn enter(&self) -> Result<Level<'a>, Box<XPathError>> {
         self.charge(1)?;
         if let Some(usage) = self.usage {
