@@ -1,5 +1,8 @@
 //! The immutable arena document and its read-only accessors.
 
+use std::collections::HashMap;
+
+use crate::dtd::Dtd;
 use crate::interner::{Interner, Symbol};
 use crate::node::{NodeData, NodeId, NodeKind, NodeRange, QName};
 
@@ -14,6 +17,9 @@ use crate::node::{NodeData, NodeId, NodeKind, NodeRange, QName};
 pub struct Document {
     pub(crate) nodes: Vec<NodeData>,
     pub(crate) interner: Interner,
+    /// ID value -> element, for XPath `id()`.
+    pub(crate) ids: HashMap<Box<str>, NodeId>,
+    pub(crate) dtd: Option<Box<Dtd>>,
 }
 
 impl Default for Document {
@@ -24,6 +30,8 @@ impl Default for Document {
         Self {
             nodes: vec![root],
             interner: Interner::new(),
+            ids: HashMap::new(),
+            dtd: None,
         }
     }
 }
@@ -77,6 +85,27 @@ impl Document {
     pub fn document_element(&self) -> Option<NodeId> {
         self.children(NodeId::ROOT)
             .find(|&c| self.kind(c) == NodeKind::Element)
+    }
+
+    /// Returns the element whose `ID`-typed attribute (declared in the DTD) or
+    /// `xml:id` attribute has this value. This is the lookup behind XPath
+    /// `id()`. When several elements share an ID, the first one wins.
+    #[must_use]
+    pub fn element_by_id(&self, id: &str) -> Option<NodeId> {
+        self.ids.get(id).copied()
+    }
+
+    /// Returns the DTD metadata from the document's `<!DOCTYPE>`, if it had one.
+    #[must_use]
+    pub fn dtd(&self) -> Option<&Dtd> {
+        self.dtd.as_deref()
+    }
+
+    /// Returns the system identifier of an unparsed entity, for XSLT
+    /// `unparsed-entity-uri()`. The URI is returned as written, unresolved.
+    #[must_use]
+    pub fn unparsed_entity_uri(&self, name: &str) -> Option<&str> {
+        self.dtd()?.unparsed_entity(name).map(|e| &*e.system_id)
     }
 
     // ----- per-node properties ---------------------------------------------

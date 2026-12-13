@@ -5,7 +5,10 @@
 //! and lays the nodes out in the arena in XPath document order. Tests use it
 //! to hand-build documents; Step 2.2 will drive it from the real XML parser.
 
+use std::collections::HashMap;
+
 use crate::document::Document;
+use crate::dtd::Dtd;
 use crate::interner::{Interner, Symbol, XMLNS_NAMESPACE_URI, XML_NAMESPACE_URI};
 use crate::node::{NodeData, NodeId, NodeKind, QName};
 use crate::TreeError;
@@ -44,6 +47,8 @@ struct PendingAttribute {
     local: Symbol,
     lexical: String,
     value: Box<str>,
+    /// Registers the value in the document's ID index (DTD `ID` type or `xml:id`).
+    is_id: bool,
 }
 
 /// Builds an immutable [`Document`] from a stream of parse events.
@@ -77,6 +82,9 @@ pub struct DocumentBuilder {
     /// Character data not yet written to the arena, so that adjacent text
     /// events become a single text node (XPath 1.0 §5.7).
     pending_text: String,
+    /// ID value -> element, first occurrence wins, for XPath `id()`.
+    ids: HashMap<Box<str>, NodeId>,
+    dtd: Option<Box<Dtd>>,
 }
 
 impl Default for DocumentBuilder {
@@ -99,7 +107,22 @@ impl DocumentBuilder {
             }],
             pending: None,
             pending_text: String::new(),
+            ids: HashMap::new(),
+            dtd: None,
         }
+    }
+
+    /// Returns how many nodes are in the arena so far, including the root and
+    /// all attribute and namespace nodes. Parsers use this to enforce a node
+    /// limit while building.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Attaches DTD metadata to the document being built.
+    pub fn set_dtd(&mut self, dtd: Dtd) {
+        self.dtd = Some(Box::new(dtd));
     }
 
     /// Returns the interner, for example to look up symbols while building.
@@ -186,6 +209,17 @@ impl DocumentBuilder {
     /// Adds an attribute to the current start tag. `name` is a lexical QName.
     /// Do not pass `xmlns` declarations here; use [`namespace`](Self::namespace).
     pub fn attribute(&mut self, name: &str, value: &str) -> Result<(), TreeError> {
+        self.add_attribute(name, value, false)
+    }
+
+    /// Adds an attribute whose value identifies its element for XPath `id()`:
+    /// one declared with type `ID` in the DTD, or `xml:id`. When two elements
+    /// share an ID, the first in document order wins.
+    pub fn id_attribute(&mut self, name: &str, value: &str) -> Result<(), TreeError> {
+        self.add_attribute(name, value, true)
+    }
+
+    fn add_attribute(&mut self, name: &str, value: &str, is_id: bool) -> Result<(), TreeError> {
         if self.pending.is_none() {
             return Err(TreeError::MalformedTree("attribute outside a start tag"));
         }
@@ -204,6 +238,7 @@ impl DocumentBuilder {
             local,
             lexical: name.to_owned(),
             value: Box::from(value),
+            is_id,
         });
         Ok(())
     }
@@ -268,6 +303,8 @@ impl DocumentBuilder {
         Ok(Document {
             nodes: self.nodes,
             interner: self.interner,
+            ids: self.ids,
+            dtd: self.dtd,
         })
     }
 
@@ -393,7 +430,8 @@ impl DocumentBuilder {
         };
 
         // 3. Resolve attribute names. Unprefixed attributes are in no namespace.
-        let mut attributes: Vec<(QName, Box<str>)> = Vec::with_capacity(pending.attributes.len());
+        let mut attributes: Vec<(QName, Box<str>, bool)> =
+            Vec::with_capacity(pending.attributes.len());
         for attr in pending.attributes {
             let namespace = match attr.prefix {
                 Some(p) => Some(
@@ -406,10 +444,10 @@ impl DocumentBuilder {
                 namespace,
                 local: attr.local,
             };
-            if attributes.iter().any(|(q, _)| q.expanded_eq(&qname)) {
+            if attributes.iter().any(|(q, _, _)| q.expanded_eq(&qname)) {
                 return Err(TreeError::DuplicateAttribute(attr.lexical));
             }
-            attributes.push((qname, attr.value));
+            attributes.push((qname, attr.value, attr.is_id));
         }
 
         // 4. Lay out element, namespace nodes, attribute nodes.
@@ -422,7 +460,10 @@ impl DocumentBuilder {
             self.push_owned(element, node)?;
         }
         let attributes_start = self.len_u32()?;
-        for (qname, value) in attributes {
+        for (qname, value, is_id) in attributes {
+            if is_id && !self.ids.contains_key(&value) {
+                self.ids.insert(value.clone(), element);
+            }
             self.push_owned(
                 element,
                 NodeData::new(NodeKind::Attribute, Some(qname), value),
