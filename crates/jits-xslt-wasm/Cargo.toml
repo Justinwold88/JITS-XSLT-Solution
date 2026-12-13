@@ -1,0 +1,19 @@
+[package]
+name = "jits-xslt-wasm"
+description = "WebAssembly XSLTProcessor polyfill front end for JITS-XSLT-Solution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jits-xslt-core.workspace = true
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

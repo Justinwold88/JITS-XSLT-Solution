@@ -1,0 +1,19 @@
+[package]
+name = "jits-xslt-cli"
+description = "xsltproc-style CLI for JITS-XSLT-Solution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "jits-xslt"
+path = "src/main.rs"
+
+[dependencies]
+jits-xslt-core.workspace = true
+
+[lints]
+workspace = true

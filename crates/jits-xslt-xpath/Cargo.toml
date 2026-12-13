@@ -1,0 +1,15 @@
+[package]
+name = "jits-xslt-xpath"
+description = "Memory-safe XPath 1.0 parser and evaluator for JITS-XSLT-Solution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+jits-xslt-tree.workspace = true
+
+[lints]
+workspace = true
