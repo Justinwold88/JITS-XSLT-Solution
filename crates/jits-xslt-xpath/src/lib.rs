@@ -1,56 +1,42 @@
-//! Memory-safe XPath 1.0 expression parser and evaluator for `JITS-XSLT-Solution`.
+//! Memory-safe XPath 1.0 expression parser for `JITS-XSLT-Solution`.
 //!
-//! Core XPath 1.0 parsing, axes, predicates, and core functions are authored directly in Phase 2.
+//! Update 1 of Step 2.3: source spans, error types, security limits, and the
+//! unabbreviated XPath 1.0 AST. Lexer and parser follow in Updates 2 and 3.
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+pub mod ast;
+mod error;
 
-use jits_xslt_tree::NodeId;
+pub use ast::{Axis, BinaryOp, Expr, LocationPath, NodeTest, QName, Step};
+pub use error::{Span, XPathError};
 
-/// XPath 1.0 four core value types.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    NodeSet(Vec<NodeId>),
-    Boolean(bool),
-    Number(f64),
-    String(String),
+/// Bounds that keep parsing cheap on hostile input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XPathLimits {
+    /// Longest expression accepted, in bytes. Checked before any scanning.
+    pub max_input_bytes: usize,
+    /// Deepest nesting accepted. Each parenthesis, predicate, function
+    /// argument list and unary minus adds a level. So does each operator in a
+    /// chain such as `a + b + c`, because the tree it builds is nested that
+    /// deep. `or`, `and` and `|` build flat lists and add none.
+    pub max_depth: usize,
 }
 
-/// Errors returned during XPath 1.0 compilation or evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum XPathError {
-    /// Placeholder error until Phase 2 XPath 1.0 implementation lands.
-    NotImplemented,
-}
-
-impl fmt::Display for XPathError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotImplemented => write!(f, "XPath 1.0 evaluation is not yet implemented"),
+impl XPathLimits {
+    /// 64 KiB of input and 128 levels of nesting.
+    #[must_use]
+    pub const fn secure_defaults() -> Self {
+        Self {
+            max_input_bytes: 64 * 1024,
+            max_depth: 128,
         }
     }
 }
 
-impl std::error::Error for XPathError {}
-
-/// Compiled XPath 1.0 expression stub.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledExpr {
-    source: String,
-}
-
-impl CompiledExpr {
-    /// Compiles an XPath 1.0 expression string.
-    pub fn compile(expr: &str) -> Result<Self, XPathError> {
-        let _ = expr;
-        Err(XPathError::NotImplemented)
-    }
-
-    /// Returns the original expression source text.
-    #[must_use]
-    pub fn source(&self) -> &str {
-        &self.source
+impl Default for XPathLimits {
+    fn default() -> Self {
+        Self::secure_defaults()
     }
 }
 
@@ -59,10 +45,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compile_returns_not_implemented_in_phase_1() {
-        assert_eq!(
-            CompiledExpr::compile("/root/item"),
-            Err(XPathError::NotImplemented)
-        );
+    fn secure_defaults_match_the_plan() {
+        let limits = XPathLimits::default();
+        assert_eq!(limits.max_input_bytes, 65_536);
+        assert_eq!(limits.max_depth, 128);
     }
 }
