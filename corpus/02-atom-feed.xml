@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Rust XML Updates</title>
+  <updated>2026-12-12T16:00:00Z</updated>
+  <entry>
+    <title>Gate 1 Complete</title>
+    <link href="https://example.org/gate-1"/>
+    <id>urn:uuid:1111</id>
+    <summary>Conformance dashboard is live.</summary>
+  </entry>
+</feed>

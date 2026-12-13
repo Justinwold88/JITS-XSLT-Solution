@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Safe Systems Podcast</title>
+    <item>
+      <title>Episode 1: Dropping C from the Browser</title>
+      <itunes:duration>42:15</itunes:duration>
+      <enclosure url="https://example.org/ep1.mp3" type="audio/mpeg"/>
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<act id="act-2026-1">
+  <title>Open Standards Act</title>
+  <section><heading>Definitions</heading><clause>Engine means a compliant processor.</clause><clause>Suite means a public test collection.</clause></section>
+  <section><heading>Compliance</heading><clause>Results shall be published openly.</clause></section>
+</act>

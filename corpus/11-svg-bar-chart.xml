@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<metrics>
+  <phase name="W2" pct="15"/>
+  <phase name="W5" pct="55"/>
+  <phase name="W12" pct="92"/>
+</metrics>

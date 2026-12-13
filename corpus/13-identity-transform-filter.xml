@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <service name="api" secret="do-not-leak">
+    <endpoint>https://api.example.org</endpoint>
+  </service>
+</config>

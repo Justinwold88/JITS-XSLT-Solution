@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="xpath" tests="3" failures="1">
+  <testcase name="axes_child" time="0.001"/>
+  <testcase name="fn_concat" time="0.002"/>
+  <testcase name="fn_id" time="0.004"><failure message="DTD not parsed"/></testcase>
+</testsuite>

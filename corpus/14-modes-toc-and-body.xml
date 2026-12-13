@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<book>
+  <chapter id="c1"><title>Parsing</title><p>Lexing XML safely.</p></chapter>
+  <chapter id="c2"><title>Evaluation</title><p>Running XPath axes.</p></chapter>
+</book>
