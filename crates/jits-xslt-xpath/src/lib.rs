@@ -1,12 +1,13 @@
 //! Memory-safe XPath 1.0 expression parser for `JITS-XSLT-Solution`.
 //!
-//! Update 1 of Step 2.3: source spans, error types, security limits, and the
-//! unabbreviated XPath 1.0 AST. Lexer and parser follow in Updates 2 and 3.
+//! Update 2 of Step 2.3: source spans, error types, security limits, the
+//! unabbreviated XPath 1.0 AST, and the §3.7 context-sensitive lexer.
 
 #![forbid(unsafe_code)]
 
 pub mod ast;
 mod error;
+pub mod lexer;
 
 pub use ast::{Axis, BinaryOp, Expr, LocationPath, NodeTest, QName, Step};
 pub use error::{Span, XPathError};
