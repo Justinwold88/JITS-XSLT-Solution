@@ -1,15 +1,15 @@
-//! The evaluation context (§1): the document, the context node, position and
-//! size, and the namespaces, variables and functions an expression can see,
-//! plus the limits that bound its work.
+//! The evaluation context (§1): the documents, the context node, position
+//! and size, and the namespaces, variables and functions an expression can
+//! see, plus the limits that bound its work.
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 
-use jits_xslt_tree::{Document, NodeId, NodeKind, XML_NAMESPACE_URI};
+use jits_xslt_tree::{DocId, Document, DocumentStore, NodeKind, NodeRef, XML_NAMESPACE_URI};
 
 use crate::error::XPathError;
-use crate::value::Value;
+use crate::value::{document_in, Value};
 
 /// A namespace URI and a local name: the identity of a variable or a function
 /// once its prefix is resolved. `namespace` is `None` for unprefixed names.
@@ -36,6 +36,13 @@ pub trait NamespaceResolver {
 /// Looks up the values of variables (`$name`).
 pub trait VariableResolver {
     /// The value bound to `name`, or `None` if it has no binding.
+    ///
+    /// The nodes of a node-set must belong to documents in the store of the
+    /// context the expression is evaluated with. The evaluator panics on a
+    /// node from any other document, as it does on a [`NodeId`] past the end
+    /// of its document.
+    ///
+    /// [`NodeId`]: jits_xslt_tree::NodeId
     fn variable(&self, name: ExpandedName<'_>) -> Option<&Value>;
 }
 
@@ -57,7 +64,8 @@ pub trait XPathFunction {
     ///
     /// `ctx` is the context of the call: its node, position and size are
     /// those of the expression that contains the call. A node-set result does
-    /// not have to be sorted; the evaluator sorts it.
+    /// not have to be sorted; the evaluator sorts it. Its nodes must belong
+    /// to documents in `ctx`'s store, as for [`VariableResolver::variable`].
     ///
     /// A function may evaluate other expressions with `ctx`; their steps and
     /// nesting count towards the evaluation that called it. One that does a
@@ -252,8 +260,8 @@ impl EvalLimits {
     /// node-set, the same as libxml2's `XPATH_MAX_NODESET_LENGTH`; and 1,000
     /// levels of nesting. Anything [`parse`](crate::parse) accepts with its
     /// default limits nests at most 645 levels deep, and 1,000 levels of the
-    /// most stack-hungry kind need about 1.3 MiB of stack in a debug build
-    /// and 0.5 MiB in a release build on x86-64, under the 2 MiB Rust gives
+    /// most stack-hungry kind need about 1.4 MiB of stack in a debug build
+    /// and 0.55 MiB in a release build on x86-64, under the 2 MiB Rust gives
     /// a spawned thread.
     #[must_use]
     pub const fn secure_defaults() -> Self {
@@ -319,12 +327,18 @@ impl Drop for Level<'_> {
     }
 }
 
-/// Everything an expression is evaluated against (§1): the document, the
+/// Everything an expression is evaluated against (§1): the documents, the
 /// context node, the context position and size (both 1-based), the
 /// namespaces, variables and functions in scope, and the limits.
 ///
+/// The documents are a [`DocumentStore`]. [`Context::new`] takes a single
+/// [`Document`], which is a store of one; [`Context::with_documents`] takes
+/// any store, such as a [`DocumentPool`](jits_xslt_tree::DocumentPool), for
+/// expressions that work across documents.
+///
 /// A `Context` is a handful of references and numbers, so it is `Copy`.
-/// Build one with [`Context::new`] and the `with_` methods:
+/// Build one with [`Context::new`] or [`Context::with_documents`] and the
+/// `with_` methods:
 ///
 /// ```
 /// use jits_xslt_tree::{XmlParser, XmlRsParser};
@@ -341,8 +355,11 @@ impl Drop for Level<'_> {
 /// ```
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
-    document: &'a Document,
-    node: NodeId,
+    /// Every document the evaluation can reach.
+    documents: &'a dyn DocumentStore,
+    /// A node of a document in `documents`, as `with_documents` and
+    /// `with_node` check.
+    node: NodeRef,
     position: usize,
     size: usize,
     namespaces: &'a dyn NamespaceResolver,
@@ -358,12 +375,44 @@ pub struct Context<'a> {
 impl<'a> Context<'a> {
     /// A context at the root of `document`, with position and size 1, no
     /// namespaces, variables or functions, and
-    /// [`EvalLimits::secure_defaults`].
+    /// [`EvalLimits::secure_defaults`]. `document` is the only document, as
+    /// [`DocId::PRIMARY`].
     #[must_use]
     pub fn new(document: &'a Document) -> Self {
+        Self::at(document, NodeRef::primary(document.root()))
+    }
+
+    /// A context at `node`, which may be in any document of `documents`,
+    /// with the same defaults as [`Context::new`]. An absolute path such as
+    /// `/a` starts at the root of the context node's document.
+    ///
+    /// ```
+    /// use jits_xslt_tree::{DocumentPool, NodeId, NodeRef, XmlParser, XmlRsParser};
+    /// use jits_xslt_xpath::{evaluate, parse, Context};
+    ///
+    /// let parser = XmlRsParser::with_secure_defaults();
+    /// let mut pool = DocumentPool::new();
+    /// pool.add(parser.parse("<main/>").unwrap());
+    /// let other = pool.add(parser.parse("<other>text</other>").unwrap());
+    ///
+    /// let ctx = Context::with_documents(&pool, NodeRef::new(other, NodeId::ROOT));
+    /// let value = evaluate(&parse("/other").unwrap(), &ctx).unwrap();
+    /// assert_eq!(value.to_string(&pool), "text");
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node` is not a node of a document in `documents`.
+    #[must_use]
+    pub fn with_documents(documents: &'a dyn DocumentStore, node: NodeRef) -> Self {
+        check_node(documents, node);
+        Self::at(documents, node)
+    }
+
+    fn at(documents: &'a dyn DocumentStore, node: NodeRef) -> Self {
         Self {
-            document,
-            node: document.root(),
+            documents,
+            node,
             position: 1,
             size: 1,
             namespaces: &NOTHING,
@@ -374,9 +423,16 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// Sets the context node. It must belong to the context's document.
+    /// Sets the context node, which may be in any document of the context's
+    /// store. For a context made with [`Context::new`], that is
+    /// `NodeRef::primary(id)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node` is not a node of a document in the store.
     #[must_use]
-    pub fn with_node(self, node: NodeId) -> Self {
+    pub fn with_node(self, node: NodeRef) -> Self {
+        check_node(self.documents, node);
         Self { node, ..self }
     }
 
@@ -415,15 +471,34 @@ impl<'a> Context<'a> {
         Self { limits, ..self }
     }
 
-    /// The document being queried.
+    /// The context node's document.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store does not hold it. [`Context::with_documents`] and
+    /// [`Context::with_node`] rule that out; inside an evaluation it can only
+    /// happen at a node that a variable or a function took from a document
+    /// outside the store.
     #[must_use]
     pub fn document(&self) -> &'a Document {
-        self.document
+        document_in(self.documents, self.node.doc)
+    }
+
+    /// The document with id `id`, if the context's store holds one.
+    #[must_use]
+    pub fn document_of(&self, id: DocId) -> Option<&'a Document> {
+        self.documents.document(id)
+    }
+
+    /// Every document the evaluation can reach.
+    #[must_use]
+    pub fn documents(&self) -> &'a dyn DocumentStore {
+        self.documents
     }
 
     /// The context node.
     #[must_use]
-    pub fn node(&self) -> NodeId {
+    pub fn node(&self) -> NodeRef {
         self.node
     }
 
@@ -494,14 +569,18 @@ impl<'a> Context<'a> {
     /// # Errors
     ///
     /// [`XPathError::EvalLimitExceeded`] when the step limit is reached.
-    pub fn string_value(&self, node: NodeId) -> Result<String, XPathError> {
-        let doc = self.document;
-        let cost = match doc.kind(node) {
-            NodeKind::Root | NodeKind::Element => doc.subtree_end(node).0 - node.0,
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node` belongs to no document in the context's store.
+    pub fn string_value(&self, node: NodeRef) -> Result<String, XPathError> {
+        let doc = document_in(self.documents, node.doc);
+        let cost = match doc.kind(node.node) {
+            NodeKind::Root | NodeKind::Element => doc.subtree_end(node.node).0 - node.node.0,
             _ => 1,
         };
         self.charge(u64::from(cost))?;
-        Ok(doc.string_value(node))
+        Ok(doc.string_value(node.node))
     }
 
     /// XPath `string()` of `value`, counted against `max_steps`.
@@ -515,7 +594,7 @@ impl<'a> Context<'a> {
                 Some(&first) => self.string_value(first),
                 None => Ok(String::new()),
             },
-            other => Ok(other.to_string(self.document)),
+            other => Ok(other.to_string(self.documents)),
         }
     }
 
@@ -527,7 +606,7 @@ impl<'a> Context<'a> {
     pub fn number(&self, value: &Value) -> Result<f64, XPathError> {
         match value {
             Value::NodeSet(_) => Ok(crate::value::string_to_number(&self.string(value)?)),
-            other => Ok(other.to_number(self.document)),
+            other => Ok(other.to_number(self.documents)),
         }
     }
 
@@ -539,7 +618,7 @@ impl<'a> Context<'a> {
     /// The same context with another focus, for predicates. (It takes
     /// `&self`, not `self` like the public `with_` methods, so the evaluator
     /// does not keep a copy of the whole context in its stack frame.)
-    pub(crate) fn with_focus(&self, node: NodeId, position: usize, size: usize) -> Self {
+    pub(crate) fn with_focus(&self, node: NodeRef, position: usize, size: usize) -> Self {
         Self {
             node,
             position,
@@ -593,6 +672,17 @@ impl fmt::Debug for Context<'_> {
     }
 }
 
+/// Panics unless `node` is a node of a document in `documents`.
+fn check_node(documents: &dyn DocumentStore, node: NodeRef) {
+    let doc = document_in(documents, node.doc);
+    assert!(
+        doc.get(node.node).is_some(),
+        "{:?} is not a node of {:?}",
+        node.node,
+        node.doc
+    );
+}
+
 /// Resolves `prefix` with `namespaces`, falling back to the built-in binding
 /// of `xml`.
 pub(crate) fn resolve_prefix<'n>(
@@ -606,6 +696,8 @@ pub(crate) fn resolve_prefix<'n>(
 
 #[cfg(test)]
 mod tests {
+    use jits_xslt_tree::{DocumentPool, NodeId, XmlParser, XmlRsParser};
+
     use super::*;
 
     #[test]
@@ -699,5 +791,45 @@ mod tests {
         let inner = Usage::default();
         assert!(std::ptr::eq(ctx.counting_in(&inner).usage.unwrap(), &usage));
         assert_eq!(usage.steps.get(), 3);
+    }
+
+    #[test]
+    fn a_context_finds_the_documents_of_its_nodes() {
+        let doc = Document::default();
+        let ctx = Context::new(&doc);
+        assert_eq!(ctx.node(), NodeRef::primary(NodeId::ROOT));
+        assert!(std::ptr::eq(ctx.document(), &doc));
+        assert!(std::ptr::eq(ctx.document_of(DocId::PRIMARY).unwrap(), &doc));
+        assert!(ctx.document_of(DocId(1)).is_none());
+
+        let parser = XmlRsParser::with_secure_defaults();
+        let mut pool = DocumentPool::new();
+        let main = pool.add(parser.parse("<main/>").unwrap());
+        let other = pool.add(parser.parse("<other/>").unwrap());
+        let in_other = NodeRef::new(other, NodeId(1));
+        let ctx = Context::with_documents(&pool, in_other);
+        assert_eq!(ctx.node(), in_other);
+        assert!(std::ptr::eq(ctx.document(), pool.document(other).unwrap()));
+        // Moving the context node moves `document()` with it.
+        let ctx = ctx.with_node(NodeRef::new(main, NodeId(1)));
+        assert!(std::ptr::eq(ctx.document(), pool.document(main).unwrap()));
+        assert!(std::ptr::eq(
+            ctx.document_of(other).unwrap(),
+            pool.document(other).unwrap()
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "DocId(1) is not in the document store")]
+    fn a_context_node_in_a_document_outside_the_store_is_refused() {
+        let doc = Document::default();
+        let _ = Context::new(&doc).with_node(NodeRef::new(DocId(1), NodeId::ROOT));
+    }
+
+    #[test]
+    #[should_panic(expected = "NodeId(9) is not a node of DocId(0)")]
+    fn a_context_node_past_the_end_of_its_document_is_refused() {
+        let doc = Document::default();
+        let _ = Context::with_documents(&doc, NodeRef::primary(NodeId(9)));
     }
 }

@@ -6,6 +6,10 @@
 //! interned as [`Symbol`]s (ADR-0003). Build documents with
 //! [`DocumentBuilder`], or parse XML with [`XmlRsParser`], which drives the
 //! builder from the `xml` crate (ADR-0002) under [`ParserLimits`] (ADR-0004).
+//!
+//! When an XSLT transformation reads more than one document, a [`NodeRef`]
+//! names a node by its [`DocId`] and [`NodeId`], and a [`DocumentStore`] such
+//! as a [`DocumentPool`] finds the document behind each [`DocId`].
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +19,7 @@ pub mod dtd;
 mod interner;
 mod node;
 pub mod parser;
+mod store;
 
 use std::fmt;
 
@@ -24,6 +29,7 @@ pub use dtd::{AttributeDecl, AttributeDefault, AttributeType, Dtd, UnparsedEntit
 pub use interner::{Interner, Symbol, XMLNS_NAMESPACE_URI, XML_NAMESPACE_URI};
 pub use node::{NodeData, NodeId, NodeKind, NodeRange, QName};
 pub use parser::{ParserLimits, XmlRsParser, MAX_ENTITY_EXPANSION_DEPTH};
+pub use store::{DocId, DocumentPool, DocumentStore, NodeRef};
 
 /// Errors returned while building or parsing a [`Document`].
 #[derive(Debug, Clone, PartialEq, Eq)]

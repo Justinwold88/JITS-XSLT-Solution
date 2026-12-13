@@ -1,20 +1,23 @@
 //! The four XPath 1.0 data types and the conversions between them (§1, §4).
 
-use jits_xslt_tree::{Document, NodeId};
+use jits_xslt_tree::{DocId, Document, DocumentStore, NodeRef};
 
 /// The result of evaluating an expression.
 ///
-/// A `NodeSet` is always sorted in ascending [`NodeId`] order, which is
-/// document order, and never holds the same node twice. The evaluator keeps to
-/// this, and it sorts node-sets that come from variables and functions. Use
-/// [`Value::node_set`] to build one from nodes in any order.
+/// A `NodeSet` is always sorted in ascending [`NodeRef`] order and never
+/// holds the same node twice. Within a document that is document order, and
+/// the nodes of different documents follow each other in [`DocId`] order.
+/// The evaluator keeps to this, and it sorts node-sets that come from
+/// variables and functions. Use [`Value::node_set`] to build one from nodes
+/// in any order.
 ///
-/// The nodes must belong to the document of the context they are used with.
+/// Every node must belong to a document in the [`DocumentStore`] of the
+/// context it is used with.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     /// An unordered collection of nodes without duplicates, stored in
     /// document order.
-    NodeSet(Vec<NodeId>),
+    NodeSet(Vec<NodeRef>),
     /// `true` or `false`.
     Boolean(bool),
     /// A double-precision IEEE 754 number, including `NaN`, both infinities
@@ -28,7 +31,7 @@ impl Value {
     /// A node-set from nodes in any order: sorts them into document order and
     /// removes duplicates.
     #[must_use]
-    pub fn node_set(mut nodes: Vec<NodeId>) -> Self {
+    pub fn node_set(mut nodes: Vec<NodeRef>) -> Self {
         if !is_document_order(&nodes) {
             nodes.sort_unstable();
             nodes.dedup();
@@ -65,11 +68,19 @@ impl Value {
     /// `NaN`: there is no `+` and no exponent. A node-set converts the
     /// string-value of its first node, so an empty node-set gives `NaN`.
     /// `true` is 1, `false` is 0.
+    ///
+    /// `docs` holds the nodes' documents. A [`Document`] is a store of one,
+    /// so `value.to_number(&doc)` works for nodes of a single document.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the first node of a node-set belongs to no document in
+    /// `docs`.
     #[must_use]
-    pub fn to_number(&self, doc: &Document) -> f64 {
+    pub fn to_number(&self, docs: &dyn DocumentStore) -> f64 {
         match self {
             Self::NodeSet(nodes) => nodes.first().map_or(f64::NAN, |&first| {
-                string_to_number(&doc.string_value(first))
+                string_to_number(&string_value(docs, first))
             }),
             Self::Boolean(b) => f64::from(u8::from(*b)),
             Self::Number(n) => *n,
@@ -82,12 +93,19 @@ impl Value {
     /// notation with the fewest digits that read back as the same number,
     /// never with an exponent; the special values are `NaN`, `Infinity`,
     /// `-Infinity`, and `0` for both zeros.
+    ///
+    /// `docs` holds the nodes' documents, as for [`to_number`](Self::to_number).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the first node of a node-set belongs to no document in
+    /// `docs`.
     #[must_use]
-    pub fn to_string(&self, doc: &Document) -> String {
+    pub fn to_string(&self, docs: &dyn DocumentStore) -> String {
         match self {
             Self::NodeSet(nodes) => nodes
                 .first()
-                .map_or_else(String::new, |&first| doc.string_value(first)),
+                .map_or_else(String::new, |&first| string_value(docs, first)),
             Self::Boolean(b) => b.to_string(),
             Self::Number(n) => number_to_string(*n),
             Self::String(s) => s.clone(),
@@ -96,8 +114,24 @@ impl Value {
 }
 
 /// Whether `nodes` is sorted in document order without duplicates.
-pub(crate) fn is_document_order(nodes: &[NodeId]) -> bool {
+pub(crate) fn is_document_order(nodes: &[NodeRef]) -> bool {
     nodes.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// The document `doc` in `docs`.
+///
+/// # Panics
+///
+/// Panics if `docs` does not hold it. Every node in a value must belong to a
+/// document in the store it is used with.
+pub(crate) fn document_in(docs: &dyn DocumentStore, doc: DocId) -> &Document {
+    docs.document(doc)
+        .unwrap_or_else(|| panic!("{doc:?} is not in the document store"))
+}
+
+/// The string-value of `node`, from its own document in `docs`.
+fn string_value(docs: &dyn DocumentStore, node: NodeRef) -> String {
+    document_in(docs, node.doc).string_value(node.node)
 }
 
 /// Converts a string to a number the way XPath `number()` does (§4.4).
@@ -145,6 +179,8 @@ pub(crate) fn number_to_string(n: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use jits_xslt_tree::{DocumentPool, NodeId, XmlParser, XmlRsParser};
+
     use super::*;
 
     #[test]
@@ -204,7 +240,7 @@ mod tests {
     #[test]
     fn booleans_follow_section_4_3() {
         assert!(!Value::NodeSet(vec![]).to_boolean());
-        assert!(Value::NodeSet(vec![NodeId::ROOT]).to_boolean());
+        assert!(Value::NodeSet(vec![NodeRef::primary(NodeId::ROOT)]).to_boolean());
         assert!(!Value::Number(0.0).to_boolean());
         assert!(!Value::Number(-0.0).to_boolean());
         assert!(!Value::Number(f64::NAN).to_boolean());
@@ -214,9 +250,33 @@ mod tests {
     }
 
     #[test]
-    fn node_set_sorts_and_removes_duplicates() {
-        let set = Value::node_set(vec![NodeId(3), NodeId(1), NodeId(3), NodeId(2)]);
-        assert_eq!(set, Value::NodeSet(vec![NodeId(1), NodeId(2), NodeId(3)]));
+    fn node_set_sorts_by_document_then_node_and_removes_duplicates() {
+        let other = |id| NodeRef::new(DocId(1), NodeId(id));
+        let primary = |id| NodeRef::primary(NodeId(id));
+        let set = Value::node_set(vec![other(1), primary(3), primary(1), other(1), primary(2)]);
+        assert_eq!(
+            set,
+            Value::NodeSet(vec![primary(1), primary(2), primary(3), other(1)])
+        );
+    }
+
+    #[test]
+    fn a_node_set_converts_through_its_first_nodes_own_document() {
+        let parser = XmlRsParser::with_secure_defaults();
+        let mut pool = DocumentPool::new();
+        pool.add(parser.parse("<a>first</a>").unwrap());
+        let second = pool.add(parser.parse("<b>2.5</b>").unwrap());
+        let set = Value::NodeSet(vec![NodeRef::new(second, NodeId::ROOT)]);
+        assert_eq!(set.to_string(&pool), "2.5");
+        assert_eq!(set.to_number(&pool), 2.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "DocId(1) is not in the document store")]
+    fn a_node_of_a_document_outside_the_store_is_a_bug() {
+        let doc = Document::default();
+        let set = Value::NodeSet(vec![NodeRef::new(DocId(1), NodeId::ROOT)]);
+        let _ = set.to_string(&doc);
     }
 
     #[test]

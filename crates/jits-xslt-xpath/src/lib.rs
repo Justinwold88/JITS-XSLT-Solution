@@ -12,9 +12,10 @@
 //!    `attribute::x`, `//` becomes `/descendant-or-self::node()/`, and so on.
 //!
 //! [`evaluate`] then computes the expression's [`Value`] against a
-//! [`Context`]: a [`jits_xslt_tree::Document`], a context node, position and
-//! size, and the namespaces, variables and functions in scope. The 13 axes
-//! and the node tests are in [`axes`]. Functions plug in through
+//! [`Context`]: a [`jits_xslt_tree::Document`] (or a
+//! [`jits_xslt_tree::DocumentStore`] of several documents), a context node,
+//! position and size, and the namespaces, variables and functions in scope.
+//! The 13 axes and the node tests are in [`axes`]. Functions plug in through
 //! [`FunctionResolver`]; this crate has no built-in functions yet.
 //!
 //! [`XPathLimits`] bounds the input length and the nesting depth of parsing,
