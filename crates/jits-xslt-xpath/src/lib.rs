@@ -60,6 +60,9 @@ mod tests {
 
     #[test]
     fn compile_returns_not_implemented_in_phase_1() {
-        assert_eq!(CompiledExpr::compile("/root/item"), Err(XPathError::NotImplemented));
+        assert_eq!(
+            CompiledExpr::compile("/root/item"),
+            Err(XPathError::NotImplemented)
+        );
     }
 }
