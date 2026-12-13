@@ -1,12 +1,15 @@
 //! Evaluator tests: all 13 axes and the node tests on a document with
 //! namespaces, attributes, comments, processing instructions and mixed text;
 //! predicates, filters and unions; operators and comparisons with their edge
-//! cases; variables and function calls; and the evaluation limits.
+//! cases; variables and function calls; node-sets that mix documents; and the
+//! evaluation limits.
 
 use std::fs;
 use std::path::Path;
 
-use jits_xslt_tree::{Document, NodeId, NodeKind, XmlParser, XmlRsParser};
+use jits_xslt_tree::{
+    DocId, Document, DocumentPool, DocumentStore, NodeId, NodeKind, NodeRef, XmlParser, XmlRsParser,
+};
 use jits_xslt_xpath::{
     evaluate, parse, Arity, CompiledExpr, Context, EvalLimits, ExpandedName, FunctionResolver,
     NamespaceResolver, Namespaces, NativeFunction, Value, Variables, XPathError, XPathFunction,
@@ -159,11 +162,18 @@ impl Fixture {
     }
 
     /// The node with this label. See [`label`].
-    fn node(&self, wanted: &str) -> NodeId {
+    fn node(&self, wanted: &str) -> NodeRef {
         self.doc
             .all_nodes()
             .find(|&id| label(&self.doc, id) == wanted)
+            .map(NodeRef::primary)
             .unwrap_or_else(|| panic!("no node labelled {wanted}"))
+    }
+
+    /// The label of a node, which must be in the fixture's document.
+    fn label(&self, node: NodeRef) -> String {
+        assert_eq!(node.doc, DocId::PRIMARY, "{node:?}");
+        label(&self.doc, node.node)
     }
 
     fn eval_at(&self, at: &str, expr: &str) -> Result<Value, XPathError> {
@@ -174,7 +184,7 @@ impl Fixture {
     /// Labels of the node-set `expr` selects from the node labelled `at`.
     fn nodes_at(&self, at: &str, expr: &str) -> Vec<String> {
         match self.eval_at(at, expr) {
-            Ok(Value::NodeSet(nodes)) => nodes.iter().map(|&id| label(&self.doc, id)).collect(),
+            Ok(Value::NodeSet(nodes)) => nodes.iter().map(|&node| self.label(node)).collect(),
             other => panic!("{expr:?} gave {other:?}, not a node-set"),
         }
     }
@@ -754,6 +764,203 @@ fn compiled_expressions_evaluate_too() {
     assert_eq!(compiled.evaluate(&f.ctx()), Ok(Value::Number(2.0)));
 }
 
+// ----- several documents ----------------------------------------------------
+
+/// Two documents for the multi-document tests. They intern their names in
+/// different orders, so a name test prepared for one would not work in the
+/// other.
+const LIBRARY: &str = concat!(
+    "<lib>",
+    "<book n='1' id='b1' price='10'><title>Alpha</title></book>",
+    "<book n='2' id='b2' price='30'><title>Beta</title></book>",
+    "</lib>",
+);
+const SHOP: &str = concat!(
+    "<shop>",
+    "<title>Shop</title>",
+    "<item n='1' ref='b2' price='20'/>",
+    "<item n='2' ref='b9' price='40'/>",
+    "</shop>",
+);
+
+/// The library and the shop in one pool, with variables that hold nodes of
+/// both: `$books` (library), `$shop` and `$items` (shop).
+struct TwoDocuments {
+    pool: DocumentPool,
+    library: DocId,
+    shop: DocId,
+    variables: Variables,
+}
+
+impl TwoDocuments {
+    fn new() -> Self {
+        let parser = XmlRsParser::with_secure_defaults();
+        let mut pool = DocumentPool::new();
+        let library = pool.add(parser.parse(LIBRARY).unwrap());
+        let shop = pool.add(parser.parse(SHOP).unwrap());
+        let mut two = Self {
+            pool,
+            library,
+            shop,
+            variables: Variables::new(),
+        };
+        let mut variables = Variables::new();
+        variables.insert("books", Value::node_set(two.elements(library, "book")));
+        variables.insert("shop", Value::node_set(two.elements(shop, "shop")));
+        variables.insert("items", Value::node_set(two.elements(shop, "item")));
+        two.variables = variables;
+        two
+    }
+
+    /// The elements called `name` in the document `doc`.
+    fn elements(&self, doc: DocId, name: &str) -> Vec<NodeRef> {
+        let document = self.pool.document(doc).unwrap();
+        document
+            .all_nodes()
+            .filter(|&id| document.kind(id) == NodeKind::Element && document.local_name(id) == name)
+            .map(|id| NodeRef::new(doc, id))
+            .collect()
+    }
+
+    fn value_at(&self, at: NodeRef, expr: &str) -> Value {
+        let ctx = Context::with_documents(&self.pool, at)
+            .with_variables(&self.variables)
+            .with_functions(&TestFunctions);
+        evaluate(&parse(expr).unwrap(), &ctx).unwrap_or_else(|e| panic!("{expr:?} failed: {e}"))
+    }
+
+    /// Labels of the node-set `expr` selects from `at`, each with its
+    /// document's name: `library:book#1`, `shop:/`.
+    fn nodes_at(&self, at: NodeRef, expr: &str) -> Vec<String> {
+        match self.value_at(at, expr) {
+            Value::NodeSet(nodes) => nodes.iter().map(|&node| self.label(node)).collect(),
+            other => panic!("{expr:?} gave {other:?}, not a node-set"),
+        }
+    }
+
+    fn label(&self, node: NodeRef) -> String {
+        let name = if node.doc == self.library {
+            "library"
+        } else {
+            "shop"
+        };
+        let doc = self.pool.document(node.doc).unwrap();
+        format!("{name}:{}", label(doc, node.node))
+    }
+
+    fn is_true(&self, expr: &str) -> bool {
+        match self.value_at(NodeRef::new(self.library, NodeId::ROOT), expr) {
+            Value::Boolean(b) => b,
+            other => panic!("{expr:?} gave {other:?}, not a boolean"),
+        }
+    }
+}
+
+#[test]
+fn nodes_of_two_documents_merge_by_document_then_in_document_order() {
+    let two = TwoDocuments::new();
+    let at = NodeRef::new(two.library, NodeId::ROOT);
+    // The library was added to the pool first, so its nodes come first,
+    // whatever the order of the operands.
+    let all = [
+        "library:book#1",
+        "library:book#2",
+        "shop:item#1",
+        "shop:item#2",
+    ];
+    assert_eq!(two.nodes_at(at, "$items | $books"), all);
+    assert_eq!(two.nodes_at(at, "$books | $items | $books"), all);
+    assert_eq!(
+        two.value_at(at, "count($items | $books)"),
+        Value::Number(4.0)
+    );
+    // Positions count in that order too.
+    assert_eq!(two.nodes_at(at, "($items | $books)[1]"), ["library:book#1"]);
+    assert_eq!(
+        two.nodes_at(at, "($items | $books)[last()]"),
+        ["shop:item#2"]
+    );
+    // Each step walks the document of the node it starts from, with the name
+    // test prepared for that document's names.
+    let library = two.pool.document(two.library).unwrap();
+    let shop = two.pool.document(two.shop).unwrap();
+    assert_ne!(
+        library.interner().get("title"),
+        shop.interner().get("title")
+    );
+    assert_eq!(
+        two.nodes_at(at, "($shop | $books)/title/text()"),
+        ["library:'Alpha'", "library:'Beta'", "shop:'Shop'"]
+    );
+    // `//` from nodes of both documents: the shop element is not inside a
+    // book's subtree, although its NodeId is smaller than the books' ones.
+    assert_eq!(
+        two.nodes_at(at, "($shop | $books)//text()"),
+        ["library:'Alpha'", "library:'Beta'", "shop:'Shop'"]
+    );
+    // A node-set converts through its first node, read from that node's own
+    // document.
+    let mixed = two.value_at(at, "$items | $books");
+    assert_eq!(mixed.to_string(&two.pool), "Alpha");
+    assert_eq!(
+        two.value_at(at, "string($items | $shop)"),
+        Value::String("Shop".to_owned())
+    );
+}
+
+#[test]
+fn an_absolute_path_starts_at_the_root_of_the_context_nodes_document() {
+    let two = TwoDocuments::new();
+    let item = two.elements(two.shop, "item")[0];
+    assert_eq!(two.nodes_at(item, "/"), ["shop:/"]);
+    assert_eq!(two.nodes_at(item, "/*"), ["shop:shop"]);
+    assert_eq!(two.nodes_at(item, "//title/text()"), ["shop:'Shop'"]);
+    assert!(two.nodes_at(item, "/lib").is_empty());
+    // From a book, the same paths stay in the library.
+    let book = two.elements(two.library, "book")[1];
+    assert_eq!(two.nodes_at(book, "/"), ["library:/"]);
+    assert_eq!(
+        two.nodes_at(book, "//title/text()"),
+        ["library:'Alpha'", "library:'Beta'"]
+    );
+    // In a predicate, `/` is the root of the node being tested.
+    assert_eq!(
+        two.nodes_at(item, "$books[/lib]"),
+        ["library:book#1", "library:book#2"]
+    );
+    assert!(two.nodes_at(item, "$books[/shop]").is_empty());
+    assert_eq!(
+        two.nodes_at(book, "($items | $books)[/shop]"),
+        ["shop:item#1", "shop:item#2"]
+    );
+    // `Context::document` is the context node's document.
+    let ctx = Context::with_documents(&two.pool, item);
+    assert!(std::ptr::eq(
+        ctx.document(),
+        two.pool.document(two.shop).unwrap()
+    ));
+    assert!(ctx.document_of(DocId(2)).is_none());
+}
+
+#[test]
+fn comparisons_between_documents_follow_section_3_4() {
+    let two = TwoDocuments::new();
+    // `=` and `!=` look for one pair of nodes, one from each document.
+    assert!(two.is_true("$books/@id = $items/@ref"));
+    assert!(two.is_true("$items[1]/@ref = $books[2]/@id"));
+    assert!(two.is_true("$books/@id != $items/@ref"));
+    assert!(!two.is_true("$books/@price = $items/@price"));
+    assert!(two.is_true("$books/@price != $items/@price"));
+    assert!(!two.is_true("$books/title = $shop/title"));
+    // `<` and the others compare the numbers on both sides: prices 10 and
+    // 30 in the library, 20 and 40 in the shop.
+    assert!(two.is_true("$books/@price < $items/@price"));
+    assert!(two.is_true("$items/@price < $books/@price"));
+    assert!(!two.is_true("$items/@price[. = 40] < $books/@price"));
+    assert!(two.is_true("$books/@price >= $items/@price[. = 20]"));
+    assert!(!two.is_true("$books/@price >= $items/@price[. = 40]"));
+}
+
 // ----- limits ---------------------------------------------------------------
 
 fn with_limits(
@@ -849,7 +1056,7 @@ fn nested_descendant_steps_stay_linear() {
 /// kind of nesting and two for the combinations that take the most stack per
 /// level, with what they give at the `r` of `<r><b/></r>` when `$v` is `r`.
 fn nested(n: usize) -> [(&'static str, String, Result<Value, XPathError>); 8] {
-    let r = Ok(Value::NodeSet(vec![NodeId(1)]));
+    let r = Ok(Value::NodeSet(vec![NodeRef::primary(NodeId(1))]));
     [
         (
             "predicates",
@@ -918,7 +1125,7 @@ fn the_deepest_parsed_expressions_evaluate_in_a_small_stack() {
             let doc = XmlRsParser::with_secure_defaults()
                 .parse("<r><b/></r>")
                 .unwrap();
-            let r = doc.document_element().unwrap();
+            let r = NodeRef::primary(doc.document_element().unwrap());
             let mut variables = Variables::new();
             variables.insert("v", Value::NodeSet(vec![r]));
             let mut namespaces = Namespaces::new();
@@ -1066,7 +1273,7 @@ fn every_corpus_expression_evaluates_against_its_input_document() {
                 let mut needs = false;
                 for &node in &context_nodes {
                     evaluations += 1;
-                    match evaluate(&expr, &ctx.with_node(node)) {
+                    match evaluate(&expr, &ctx.with_node(NodeRef::primary(node))) {
                         Ok(Value::NodeSet(nodes)) => nodes_selected += nodes.len(),
                         Ok(_) => {}
                         // The core functions arrive in Step 2.5 and XSLT

@@ -6,6 +6,11 @@
 //! positions in axis order: nearest first on reverse axes, document order
 //! everywhere else (§2.4, §3.3).
 //!
+//! Nodes are [`NodeRef`]s, so a node-set can hold nodes of several documents
+//! (XSLT's `document()` brings them in). A location path starts at the root
+//! of the context node's document, and each step walks the axis in the
+//! document of the node it starts from.
+//!
 //! Work is counted against [`EvalLimits`](crate::EvalLimits): one step per
 //! expression node evaluated and per predicate tested, one per node an axis
 //! visits, and one per node scanned to build a string-value. A collection of
@@ -25,13 +30,13 @@
 
 use std::collections::HashSet;
 
-use jits_xslt_tree::{NodeId, NodeKind};
+use jits_xslt_tree::{DocId, Document, NodeId, NodeKind, NodeRef};
 
 use crate::ast::{Axis, BinaryOp, Expr, LocationPath, QName, Step};
 use crate::axes::{axis_nodes, NodeMatcher};
 use crate::context::{Context, ExpandedName, Usage, XPathFunction};
 use crate::error::XPathError;
-use crate::value::{string_to_number, Value};
+use crate::value::{document_in, string_to_number, Value};
 
 /// Errors travel boxed inside the evaluator, as in the parser: with the
 /// 64-byte `XPathError` inline, every `Result` held in the recursive frames
@@ -80,11 +85,11 @@ fn eval(expr: &Expr, ctx: &Context<'_>) -> Evaluated<Value> {
 
 // ----- location paths, steps and predicates (§2) ----------------------------
 
-/// A location path (§2): its steps one after another, from the root or from
-/// the context node.
+/// A location path (§2): its steps one after another, from the root of the
+/// context node's document or from the context node.
 fn location_path(path: &LocationPath, ctx: &Context<'_>) -> Evaluated<Value> {
     let start = if path.absolute {
-        ctx.document().root()
+        NodeRef::new(ctx.node().doc, NodeId::ROOT)
     } else {
         ctx.node()
     };
@@ -98,28 +103,23 @@ fn location_path(path: &LocationPath, ctx: &Context<'_>) -> Evaluated<Value> {
 /// One location step from every node of `input` (§2.1): the nodes on the
 /// axis that pass the node test, filtered by the predicates separately for
 /// each input node, then merged into document order.
-fn step_nodes(input: &[NodeId], step: &Step, ctx: &Context<'_>) -> Evaluated<Vec<NodeId>> {
-    let doc = ctx.document();
-    // Prepared even for an empty input, so an undeclared prefix is reported.
-    let matcher = matcher(step, ctx)?;
+fn step_nodes(input: &[NodeRef], step: &Step, ctx: &Context<'_>) -> Evaluated<Vec<NodeRef>> {
+    // Prepared for the context node's document first, even for an empty
+    // input, so an undeclared prefix is always reported.
+    let mut test = StepTest::new(step, ctx.node().doc, ctx)?;
     // Without predicates, an input node inside the subtree of an earlier one
     // adds no new descendants. Skipping it keeps `a//b` linear when `a`
-    // elements nest. (An attribute or namespace node is never a descendant,
-    // so it is never skipped.)
+    // elements nest.
     let skip_nested = step.predicates.is_empty()
         && matches!(step.axis, Axis::Descendant | Axis::DescendantOrSelf);
-    let mut covered_until = 0;
+    let mut covered_until = NodeRef::primary(NodeId::ROOT);
     let mut out = Collector::new(ctx);
     for &node in input {
-        if skip_nested {
-            let is_attribute_like =
-                matches!(doc.kind(node), NodeKind::Attribute | NodeKind::Namespace);
-            if node.0 < covered_until && !is_attribute_like {
-                continue;
-            }
-            covered_until = covered_until.max(doc.subtree_end(node).0);
+        test.prepare_for(node.doc, step, ctx)?;
+        if skip_nested && is_covered(node, test.document, &mut covered_until) {
+            continue;
         }
-        let mut candidates = axis_matches(step.axis, node, &matcher, ctx)?;
+        let mut candidates = axis_matches(step.axis, node, &test, ctx)?;
         for predicate in &step.predicates {
             candidates = apply_predicate(candidates, predicate, ctx)?;
         }
@@ -128,32 +128,74 @@ fn step_nodes(input: &[NodeId], step: &Step, ctx: &Context<'_>) -> Evaluated<Vec
     out.finish(ctx)
 }
 
-/// The step's node test, prepared once for all its input nodes.
-fn matcher(step: &Step, ctx: &Context<'_>) -> Evaluated<NodeMatcher> {
-    let doc = ctx.document();
-    Ok(NodeMatcher::new(
-        doc,
-        step.axis,
-        &step.node_test,
-        ctx.namespace_resolver(),
-    )?)
+/// For the descendant shortcut: whether `node` is inside a subtree already
+/// walked. `covered_until` is the first node after those subtrees; a node of
+/// a later document always comes after it. If `node` is not covered, its own
+/// subtree is added. An attribute or namespace node is never a descendant,
+/// so it is never covered.
+fn is_covered(node: NodeRef, doc: &Document, covered_until: &mut NodeRef) -> bool {
+    let is_attribute_like = matches!(
+        doc.kind(node.node),
+        NodeKind::Attribute | NodeKind::Namespace
+    );
+    if node < *covered_until && !is_attribute_like {
+        return true;
+    }
+    let end = NodeRef::new(node.doc, doc.subtree_end(node.node));
+    *covered_until = (*covered_until).max(end);
+    false
+}
+
+/// A step's node test, prepared for the names of one document. Every
+/// document interns its own names, so the test is prepared again when the
+/// input moves on to another document; the input is sorted, so that happens
+/// once per document.
+struct StepTest<'a> {
+    doc: DocId,
+    document: &'a Document,
+    matcher: NodeMatcher,
+}
+
+impl<'a> StepTest<'a> {
+    fn new(step: &Step, doc: DocId, ctx: &Context<'a>) -> Evaluated<Self> {
+        let document = document_in(ctx.documents(), doc);
+        let matcher = NodeMatcher::new(
+            document,
+            step.axis,
+            &step.node_test,
+            ctx.namespace_resolver(),
+        )?;
+        Ok(Self {
+            doc,
+            document,
+            matcher,
+        })
+    }
+
+    /// Prepares the test for the document `doc`, unless it already is.
+    fn prepare_for(&mut self, doc: DocId, step: &Step, ctx: &Context<'a>) -> Evaluated<()> {
+        if doc != self.doc {
+            *self = Self::new(step, doc, ctx)?;
+        }
+        Ok(())
+    }
 }
 
 /// The nodes on `axis` from `node` that pass the node test, in axis order.
 /// Each node the axis visits is one step.
 fn axis_matches(
     axis: Axis,
-    node: NodeId,
-    matcher: &NodeMatcher,
+    node: NodeRef,
+    test: &StepTest<'_>,
     ctx: &Context<'_>,
-) -> Evaluated<Vec<NodeId>> {
-    let doc = ctx.document();
+) -> Evaluated<Vec<NodeRef>> {
+    let doc = test.document;
     let mut visited = 0;
     let mut matches = Vec::new();
-    for id in axis_nodes(doc, axis, node) {
+    for id in axis_nodes(doc, axis, node.node) {
         visited += 1;
-        if matcher.matches(doc, id) {
-            matches.push(id);
+        if test.matcher.matches(doc, id) {
+            matches.push(NodeRef::new(node.doc, id));
         }
     }
     ctx.charge(visited)?;
@@ -163,10 +205,10 @@ fn axis_matches(
 /// Keeps the nodes for which `predicate` is true (§2.4). Positions count
 /// from 1 in the order of `nodes`.
 fn apply_predicate(
-    nodes: Vec<NodeId>,
+    nodes: Vec<NodeRef>,
     predicate: &Expr,
     ctx: &Context<'_>,
-) -> Evaluated<Vec<NodeId>> {
+) -> Evaluated<Vec<NodeRef>> {
     // `[2]` picks one node without evaluating anything per node.
     if let Expr::Number(n) = predicate {
         return pick(nodes, *n, ctx);
@@ -187,7 +229,7 @@ fn apply_predicate(
 
 /// `[n]` for a number `n`: the node at position `n`, if there is one. It
 /// counts as the one step evaluating `n` would take.
-fn pick(nodes: Vec<NodeId>, n: f64, ctx: &Context<'_>) -> Evaluated<Vec<NodeId>> {
+fn pick(nodes: Vec<NodeRef>, n: f64, ctx: &Context<'_>) -> Evaluated<Vec<NodeRef>> {
     ctx.charge(1)?;
     let in_range = n >= 1.0 && n.fract() == 0.0 && n <= nodes.len() as f64;
     Ok(if in_range {
@@ -230,7 +272,7 @@ fn filter(
 }
 
 /// The value before a filter's `[` or `/`, which must be a node-set.
-fn filtered_node_set(value: Value, only_a_path_follows: bool) -> Evaluated<Vec<NodeId>> {
+fn filtered_node_set(value: Value, only_a_path_follows: bool) -> Evaluated<Vec<NodeRef>> {
     let what = if only_a_path_follows {
         "the expression before '/'"
     } else {
@@ -255,7 +297,7 @@ fn union(members: &[Expr], ctx: &Context<'_>) -> Evaluated<Value> {
 /// it still holds more than `max_node_set_size` nodes, that is an error.
 /// The threshold then doubles with the collection, so sorting stays cheap.
 struct Collector {
-    nodes: Vec<NodeId>,
+    nodes: Vec<NodeRef>,
     compact_at: usize,
 }
 
@@ -267,7 +309,7 @@ impl Collector {
         }
     }
 
-    fn add(&mut self, mut nodes: Vec<NodeId>, ctx: &Context<'_>) -> Evaluated<()> {
+    fn add(&mut self, mut nodes: Vec<NodeRef>, ctx: &Context<'_>) -> Evaluated<()> {
         self.nodes.append(&mut nodes);
         if self.nodes.len() <= self.compact_at {
             return Ok(());
@@ -291,7 +333,7 @@ impl Collector {
 
     /// The nodes in document order without duplicates, checked against
     /// `max_node_set_size`.
-    fn finish(mut self, ctx: &Context<'_>) -> Evaluated<Vec<NodeId>> {
+    fn finish(mut self, ctx: &Context<'_>) -> Evaluated<Vec<NodeRef>> {
         self.nodes.sort_unstable();
         self.nodes.dedup();
         let max = ctx.limits().max_node_set_size;
@@ -311,7 +353,7 @@ fn too_many_nodes(max: usize) -> Box<XPathError> {
 }
 
 /// The nodes of `value`, or a type error naming `what` had to be a node-set.
-fn node_set(value: Value, what: &str) -> Evaluated<Vec<NodeId>> {
+fn node_set(value: Value, what: &str) -> Evaluated<Vec<NodeRef>> {
     match value {
         Value::NodeSet(nodes) => Ok(nodes),
         other => Err(Box::new(XPathError::TypeError {
@@ -507,21 +549,21 @@ fn mirror(op: BinaryOp) -> BinaryOp {
 /// booleans if either is a boolean, else as numbers if either is a number,
 /// else as strings. The other four always compare as numbers.
 fn compare_values(op: BinaryOp, left: &Value, right: &Value, ctx: &Context<'_>) -> bool {
-    let doc = ctx.document();
+    let docs = ctx.documents();
     match op {
         BinaryOp::Equal | BinaryOp::NotEqual => {
             let either = |is: fn(&Value) -> bool| is(left) || is(right);
             let equal = if either(|v| matches!(v, Value::Boolean(_))) {
                 left.to_boolean() == right.to_boolean()
             } else if either(|v| matches!(v, Value::Number(_))) {
-                left.to_number(doc) == right.to_number(doc)
+                left.to_number(docs) == right.to_number(docs)
             } else {
-                left.to_string(doc) == right.to_string(doc)
+                left.to_string(docs) == right.to_string(docs)
             };
             // For numbers too: IEEE 754 makes `NaN != NaN` true.
             equal == (op == BinaryOp::Equal)
         }
-        _ => compare_numbers(op, left.to_number(doc), right.to_number(doc)),
+        _ => compare_numbers(op, left.to_number(docs), right.to_number(docs)),
     }
 }
 
@@ -540,7 +582,7 @@ fn compare_numbers(op: BinaryOp, a: f64, b: f64) -> bool {
 /// `nodes op other`, true if it holds for at least one node.
 fn compare_node_set(
     op: BinaryOp,
-    nodes: &[NodeId],
+    nodes: &[NodeRef],
     other: &Value,
     ctx: &Context<'_>,
 ) -> Evaluated<bool> {
@@ -569,8 +611,8 @@ fn compare_node_set(
 /// true. Each case takes linear time instead of trying every pair.
 fn compare_node_sets(
     op: BinaryOp,
-    left: &[NodeId],
-    right: &[NodeId],
+    left: &[NodeRef],
+    right: &[NodeRef],
     ctx: &Context<'_>,
 ) -> Evaluated<bool> {
     let Some(&first) = left.first() else {
@@ -624,7 +666,7 @@ fn compare_node_sets(
 
 /// Whether `test` holds for the string-value of at least one node.
 fn any_string_value(
-    nodes: &[NodeId],
+    nodes: &[NodeRef],
     ctx: &Context<'_>,
     test: impl Fn(&str) -> bool,
 ) -> Evaluated<bool> {
@@ -638,7 +680,7 @@ fn any_string_value(
 
 /// The smallest and largest number among the string-values of `nodes`,
 /// leaving out NaN, or `None` if every one is NaN.
-fn number_range(nodes: &[NodeId], ctx: &Context<'_>) -> Evaluated<Option<(f64, f64)>> {
+fn number_range(nodes: &[NodeRef], ctx: &Context<'_>) -> Evaluated<Option<(f64, f64)>> {
     let mut range: Option<(f64, f64)> = None;
     for &node in nodes {
         let n = string_to_number(&ctx.string_value(node)?);
