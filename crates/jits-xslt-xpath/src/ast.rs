@@ -95,6 +95,23 @@ impl Axis {
         Self::ALL.into_iter().find(|axis| axis.name() == name)
     }
 
+    /// Whether the axis runs backwards through the document, nearest node
+    /// first, so that `[1]` picks the node closest to the context node
+    /// (§2.4). These are `ancestor`, `ancestor-or-self`, `preceding`,
+    /// `preceding-sibling`, and `parent`, which holds at most one node, so
+    /// counting it either way gives the same result.
+    #[must_use]
+    pub const fn is_reverse(self) -> bool {
+        matches!(
+            self,
+            Self::Ancestor
+                | Self::AncestorOrSelf
+                | Self::Parent
+                | Self::Preceding
+                | Self::PrecedingSibling
+        )
+    }
+
     /// The axis name as written in XPath.
     #[must_use]
     pub const fn name(self) -> &'static str {

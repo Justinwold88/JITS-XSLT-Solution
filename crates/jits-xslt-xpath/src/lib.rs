@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod axes;
 mod context;
 mod error;
 pub mod lexer;
