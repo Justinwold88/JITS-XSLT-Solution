@@ -28,13 +28,20 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+mod context;
 mod error;
 pub mod lexer;
 mod parser;
+mod value;
 
 pub use ast::{Axis, BinaryOp, Expr, LocationPath, NodeTest, QName, Step};
+pub use context::{
+    Arity, Context, EvalLimits, ExpandedName, FunctionResolver, NamespaceResolver, Namespaces,
+    NativeFn, NativeFunction, VariableResolver, Variables, XPathFunction,
+};
 pub use error::{Span, XPathError};
 pub use parser::{parse, parse_with_limits};
+pub use value::Value;
 
 /// Bounds that keep parsing cheap on hostile input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

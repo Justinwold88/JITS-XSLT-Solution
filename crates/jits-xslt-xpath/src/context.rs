@@ -1,0 +1,693 @@
+//! The evaluation context (§1): the document, the context node, position and
+//! size, and the namespaces, variables and functions an expression can see,
+//! plus the limits that bound its work.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fmt;
+
+use jits_xslt_tree::{Document, NodeId, NodeKind, XML_NAMESPACE_URI};
+
+use crate::error::XPathError;
+use crate::value::Value;
+
+/// A namespace URI and a local name: the identity of a variable or a function
+/// once its prefix is resolved. `namespace` is `None` for unprefixed names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExpandedName<'a> {
+    /// The namespace URI, or `None` for no namespace.
+    pub namespace: Option<&'a str>,
+    /// The local part.
+    pub local: &'a str,
+}
+
+/// Resolves the prefixes an expression uses (`p:name`, `p:*`, `$p:var`,
+/// `p:func()`) to namespace URIs. In XSLT these are the namespaces in scope
+/// on the stylesheet element that holds the expression.
+///
+/// Unprefixed names are never resolved: in XPath 1.0 they are always in no
+/// namespace, whatever the default namespace is. The `xml` prefix is always
+/// bound, even if the resolver does not know it.
+pub trait NamespaceResolver {
+    /// The namespace URI bound to `prefix`, or `None` if it is not declared.
+    fn namespace_uri(&self, prefix: &str) -> Option<&str>;
+}
+
+/// Looks up the values of variables (`$name`).
+pub trait VariableResolver {
+    /// The value bound to `name`, or `None` if it has no binding.
+    fn variable(&self, name: ExpandedName<'_>) -> Option<&Value>;
+}
+
+/// Looks up functions by name. The core library (Step 2.5), the XSLT
+/// functions (`key()`, `current()`, ...) and extension functions all plug in
+/// through this trait.
+pub trait FunctionResolver {
+    /// The function called `name`, or `None` if there is none.
+    fn function(&self, name: ExpandedName<'_>) -> Option<&dyn XPathFunction>;
+}
+
+/// A function that expressions can call.
+pub trait XPathFunction {
+    /// How many arguments it takes. The evaluator checks this before it
+    /// evaluates the arguments, so `call` always gets an accepted number.
+    fn arity(&self) -> Arity;
+
+    /// Calls the function with its evaluated arguments.
+    ///
+    /// `ctx` is the context of the call: its node, position and size are
+    /// those of the expression that contains the call. A node-set result does
+    /// not have to be sorted; the evaluator sorts it.
+    ///
+    /// A function may evaluate other expressions with `ctx`; their steps and
+    /// nesting count towards the evaluation that called it. One that does a
+    /// lot of work of its own should count it with [`Context::charge`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever the function reports, typically [`XPathError::TypeError`].
+    fn call(&self, ctx: &Context<'_>, args: Vec<Value>) -> Result<Value, XPathError>;
+}
+
+/// How many arguments a function takes: at least `min`, and at most `max`
+/// (`None` for no upper limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arity {
+    /// The fewest arguments.
+    pub min: usize,
+    /// The most arguments, or `None` for no upper limit.
+    pub max: Option<usize>,
+}
+
+impl Arity {
+    /// Exactly `n` arguments.
+    #[must_use]
+    pub const fn exactly(n: usize) -> Self {
+        Self {
+            min: n,
+            max: Some(n),
+        }
+    }
+
+    /// From `min` to `max` arguments.
+    #[must_use]
+    pub const fn between(min: usize, max: usize) -> Self {
+        Self {
+            min,
+            max: Some(max),
+        }
+    }
+
+    /// `min` arguments or more.
+    #[must_use]
+    pub const fn at_least(min: usize) -> Self {
+        Self { min, max: None }
+    }
+
+    /// Whether a call with `count` arguments is allowed.
+    #[must_use]
+    pub const fn accepts(self, count: usize) -> bool {
+        count >= self.min
+            && match self.max {
+                Some(max) => count <= max,
+                None => true,
+            }
+    }
+}
+
+/// The signature of a function written as a plain Rust `fn`.
+pub type NativeFn = fn(&Context<'_>, Vec<Value>) -> Result<Value, XPathError>;
+
+/// An [`XPathFunction`] made from an [`Arity`] and a plain `fn`, for functions
+/// that need nothing but the context and their arguments. It can be a
+/// `static`, so a resolver can hand out `&'static` references to it.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeFunction {
+    arity: Arity,
+    call: NativeFn,
+}
+
+impl NativeFunction {
+    /// A function that takes `arity` arguments and runs `call`.
+    #[must_use]
+    pub const fn new(arity: Arity, call: NativeFn) -> Self {
+        Self { arity, call }
+    }
+}
+
+impl XPathFunction for NativeFunction {
+    fn arity(&self) -> Arity {
+        self.arity
+    }
+
+    fn call(&self, ctx: &Context<'_>, args: Vec<Value>) -> Result<Value, XPathError> {
+        (self.call)(ctx, args)
+    }
+}
+
+/// A simple [`NamespaceResolver`]: a map from prefixes to namespace URIs.
+#[derive(Debug, Clone, Default)]
+pub struct Namespaces {
+    map: HashMap<String, String>,
+}
+
+impl Namespaces {
+    /// An empty map. The `xml` prefix still resolves.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds `prefix` to `uri`, replacing any earlier binding of `prefix`.
+    pub fn insert(&mut self, prefix: &str, uri: &str) {
+        self.map.insert(prefix.to_owned(), uri.to_owned());
+    }
+}
+
+impl NamespaceResolver for Namespaces {
+    fn namespace_uri(&self, prefix: &str) -> Option<&str> {
+        self.map.get(prefix).map(String::as_str)
+    }
+}
+
+/// A simple [`VariableResolver`]: a list of bindings.
+#[derive(Debug, Clone, Default)]
+pub struct Variables {
+    bindings: Vec<(Option<String>, String, Value)>,
+}
+
+impl Variables {
+    /// No bindings.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds the unprefixed variable `$name`, replacing any earlier binding.
+    pub fn insert(&mut self, name: &str, value: Value) {
+        self.bind(None, name, value);
+    }
+
+    /// Binds the variable with namespace URI `namespace` and local name
+    /// `local`, which an expression refers to as `$p:local` for any prefix
+    /// `p` bound to `namespace`.
+    pub fn insert_ns(&mut self, namespace: &str, local: &str, value: Value) {
+        self.bind(Some(namespace), local, value);
+    }
+
+    fn bind(&mut self, namespace: Option<&str>, local: &str, value: Value) {
+        let key = ExpandedName { namespace, local };
+        match self
+            .bindings
+            .iter_mut()
+            .find(|(ns, l, _)| same_name(ns, l, key))
+        {
+            Some(binding) => binding.2 = value,
+            None => self
+                .bindings
+                .push((namespace.map(str::to_owned), local.to_owned(), value)),
+        }
+    }
+}
+
+impl VariableResolver for Variables {
+    fn variable(&self, name: ExpandedName<'_>) -> Option<&Value> {
+        self.bindings
+            .iter()
+            .find(|(ns, l, _)| same_name(ns, l, name))
+            .map(|(_, _, value)| value)
+    }
+}
+
+fn same_name(namespace: &Option<String>, local: &str, name: ExpandedName<'_>) -> bool {
+    namespace.as_deref() == name.namespace && local == name.local
+}
+
+/// Bounds on the work of one evaluation, so a hostile expression or document
+/// gets an [`XPathError::EvalLimitExceeded`] instead of running for hours or
+/// exhausting memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalLimits {
+    /// The most steps one call to `evaluate` may take. Evaluating an
+    /// expression node or testing a predicate takes one step, each node an
+    /// axis visits takes one, and building the string-value of a node takes
+    /// one for each node of its subtree. Functions can take more through
+    /// [`Context::charge`].
+    pub max_steps: u64,
+    /// The most nodes one node-set may hold.
+    pub max_node_set_size: usize,
+    /// How deeply evaluations may nest. An expression node evaluated inside
+    /// another is one level deeper, and so is a predicate being tested,
+    /// because testing one passes through more of the evaluator's functions
+    /// than any other kind of nesting. What a function evaluates with the
+    /// context it was given counts on from the function call's level. Every
+    /// level takes stack, so this keeps a deeply nested expression from
+    /// overflowing it, however the expression was built.
+    pub max_depth: usize,
+}
+
+impl EvalLimits {
+    /// 100 million steps, about a hundred passes over the largest document
+    /// `ParserLimits::secure_defaults` accepts; 10 million nodes per
+    /// node-set, the same as libxml2's `XPATH_MAX_NODESET_LENGTH`; and 1,000
+    /// levels of nesting. Anything [`parse`](crate::parse) accepts with its
+    /// default limits nests at most 645 levels deep, and 1,000 levels of the
+    /// most stack-hungry kind need about 1.3 MiB of stack in a debug build
+    /// and 0.5 MiB in a release build on x86-64, under the 2 MiB Rust gives
+    /// a spawned thread.
+    #[must_use]
+    pub const fn secure_defaults() -> Self {
+        Self {
+            max_steps: 100_000_000,
+            max_node_set_size: 10_000_000,
+            max_depth: 1_000,
+        }
+    }
+}
+
+impl Default for EvalLimits {
+    fn default() -> Self {
+        Self::secure_defaults()
+    }
+}
+
+/// Resolves nothing. The default namespaces, variables and functions of a
+/// [`Context`].
+struct Nothing;
+
+impl NamespaceResolver for Nothing {
+    fn namespace_uri(&self, _prefix: &str) -> Option<&str> {
+        None
+    }
+}
+
+impl VariableResolver for Nothing {
+    fn variable(&self, _name: ExpandedName<'_>) -> Option<&Value> {
+        None
+    }
+}
+
+impl FunctionResolver for Nothing {
+    fn function(&self, _name: ExpandedName<'_>) -> Option<&dyn XPathFunction> {
+        None
+    }
+}
+
+static NOTHING: Nothing = Nothing;
+
+/// What one evaluation has used so far, shared by every context derived from
+/// the one `evaluate` was given.
+#[derive(Debug, Default)]
+pub(crate) struct Usage {
+    steps: Cell<u64>,
+    depth: Cell<usize>,
+}
+
+/// One level of nesting in the evaluation in progress, given back when it is
+/// dropped, so the depth comes back down on every path out of a function,
+/// errors included.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct Level<'a> {
+    usage: Option<&'a Usage>,
+}
+
+impl Drop for Level<'_> {
+    fn drop(&mut self) {
+        if let Some(usage) = self.usage {
+            usage.depth.set(usage.depth.get() - 1);
+        }
+    }
+}
+
+/// Everything an expression is evaluated against (§1): the document, the
+/// context node, the context position and size (both 1-based), the
+/// namespaces, variables and functions in scope, and the limits.
+///
+/// A `Context` is a handful of references and numbers, so it is `Copy`.
+#[derive(Clone, Copy)]
+pub struct Context<'a> {
+    document: &'a Document,
+    node: NodeId,
+    position: usize,
+    size: usize,
+    namespaces: &'a dyn NamespaceResolver,
+    variables: &'a dyn VariableResolver,
+    functions: &'a dyn FunctionResolver,
+    limits: EvalLimits,
+    /// What the evaluation in progress has used, shared with every context
+    /// the evaluator derives from this one. `None` until `evaluate` starts
+    /// counting.
+    usage: Option<&'a Usage>,
+}
+
+impl<'a> Context<'a> {
+    /// A context at the root of `document`, with position and size 1, no
+    /// namespaces, variables or functions, and
+    /// [`EvalLimits::secure_defaults`].
+    #[must_use]
+    pub fn new(document: &'a Document) -> Self {
+        Self {
+            document,
+            node: document.root(),
+            position: 1,
+            size: 1,
+            namespaces: &NOTHING,
+            variables: &NOTHING,
+            functions: &NOTHING,
+            limits: EvalLimits::secure_defaults(),
+            usage: None,
+        }
+    }
+
+    /// Sets the context node. It must belong to the context's document.
+    #[must_use]
+    pub fn with_node(self, node: NodeId) -> Self {
+        Self { node, ..self }
+    }
+
+    /// Sets the context position and size, as `position()` and `last()`
+    /// return them.
+    #[must_use]
+    pub fn with_position(self, position: usize, size: usize) -> Self {
+        Self {
+            position,
+            size,
+            ..self
+        }
+    }
+
+    /// Sets the namespace prefixes the expression can use.
+    #[must_use]
+    pub fn with_namespaces(self, namespaces: &'a dyn NamespaceResolver) -> Self {
+        Self { namespaces, ..self }
+    }
+
+    /// Sets the variable bindings.
+    #[must_use]
+    pub fn with_variables(self, variables: &'a dyn VariableResolver) -> Self {
+        Self { variables, ..self }
+    }
+
+    /// Sets the function library.
+    #[must_use]
+    pub fn with_functions(self, functions: &'a dyn FunctionResolver) -> Self {
+        Self { functions, ..self }
+    }
+
+    /// Sets the evaluation limits.
+    #[must_use]
+    pub fn with_limits(self, limits: EvalLimits) -> Self {
+        Self { limits, ..self }
+    }
+
+    /// The document being queried.
+    #[must_use]
+    pub fn document(&self) -> &'a Document {
+        self.document
+    }
+
+    /// The context node.
+    #[must_use]
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// The context position, from 1. `position()` returns it.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The context size. `last()` returns it.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The evaluation limits.
+    #[must_use]
+    pub fn limits(&self) -> EvalLimits {
+        self.limits
+    }
+
+    /// The namespace URI bound to `prefix`. The `xml` prefix is always bound
+    /// to `http://www.w3.org/XML/1998/namespace`.
+    #[must_use]
+    pub fn namespace_uri(&self, prefix: &str) -> Option<&'a str> {
+        resolve_prefix(self.namespaces, prefix)
+    }
+
+    /// The value of the variable `name`, if it has one.
+    #[must_use]
+    pub fn variable(&self, name: ExpandedName<'_>) -> Option<&'a Value> {
+        self.variables.variable(name)
+    }
+
+    /// The function called `name`, if there is one.
+    #[must_use]
+    pub fn function(&self, name: ExpandedName<'_>) -> Option<&'a dyn XPathFunction> {
+        self.functions.function(name)
+    }
+
+    /// Counts `steps` against [`EvalLimits::max_steps`]. Functions that do a
+    /// lot of work per call should use it, so a hostile expression cannot
+    /// make them run unbounded. Outside `evaluate` nothing is counted.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathError::EvalLimitExceeded`] once the evaluation has taken more
+    /// than `max_steps` steps.
+    pub fn charge(&self, steps: u64) -> Result<(), XPathError> {
+        let Some(usage) = self.usage else {
+            return Ok(());
+        };
+        let total = usage.steps.get().saturating_add(steps);
+        usage.steps.set(total);
+        if total > self.limits.max_steps {
+            Err(XPathError::EvalLimitExceeded {
+                what: "steps",
+                max: self.limits.max_steps,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The string-value of `node` (§5), counted against `max_steps`: one step
+    /// for each node of its subtree.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathError::EvalLimitExceeded`] when the step limit is reached.
+    pub fn string_value(&self, node: NodeId) -> Result<String, XPathError> {
+        let doc = self.document;
+        let cost = match doc.kind(node) {
+            NodeKind::Root | NodeKind::Element => doc.subtree_end(node).0 - node.0,
+            _ => 1,
+        };
+        self.charge(u64::from(cost))?;
+        Ok(doc.string_value(node))
+    }
+
+    /// XPath `string()` of `value`, counted against `max_steps`.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathError::EvalLimitExceeded`] when the step limit is reached.
+    pub fn string(&self, value: &Value) -> Result<String, XPathError> {
+        match value {
+            Value::NodeSet(nodes) => match nodes.first() {
+                Some(&first) => self.string_value(first),
+                None => Ok(String::new()),
+            },
+            other => Ok(other.to_string(self.document)),
+        }
+    }
+
+    /// XPath `number()` of `value`, counted against `max_steps`.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathError::EvalLimitExceeded`] when the step limit is reached.
+    pub fn number(&self, value: &Value) -> Result<f64, XPathError> {
+        match value {
+            Value::NodeSet(_) => Ok(crate::value::string_to_number(&self.string(value)?)),
+            other => Ok(other.to_number(self.document)),
+        }
+    }
+
+    /// The namespace resolver, for preparing node tests.
+    #[allow(dead_code)]
+    pub(crate) fn namespace_resolver(&self) -> &'a dyn NamespaceResolver {
+        self.namespaces
+    }
+
+    /// The same context with another focus, for predicates. (It takes
+    /// `&self`, not `self` like the public `with_` methods, so the evaluator
+    /// does not keep a copy of the whole context in its stack frame.)
+    #[allow(dead_code)]
+    pub(crate) fn with_focus(&self, node: NodeId, position: usize, size: usize) -> Self {
+        Self {
+            node,
+            position,
+            size,
+            ..*self
+        }
+    }
+
+    /// This context, counting in `usage` unless it already counts for an
+    /// evaluation in progress (a function that evaluates another expression
+    /// keeps the caller's count and depth).
+    #[allow(dead_code)]
+    pub(crate) fn counting_in<'b>(&self, usage: &'b Usage) -> Context<'b>
+    where
+        'a: 'b,
+    {
+        Context {
+            usage: Some(self.usage.unwrap_or(usage)),
+            ..*self
+        }
+    }
+
+    /// Starts evaluating something nested: one step, and one level deeper
+    /// until the returned [`Level`] is dropped. On an error nothing has
+    /// changed but the step count.
+    #[allow(dead_code)]
+    pub(crate) fn enter(&self) -> Result<Level<'a>, Box<XPathError>> {
+        self.charge(1)?;
+        if let Some(usage) = self.usage {
+            let depth = usage.depth.get() + 1;
+            if depth > self.limits.max_depth {
+                return Err(Box::new(XPathError::EvalLimitExceeded {
+                    what: "levels of nesting",
+                    max: self.limits.max_depth as u64,
+                }));
+            }
+            usage.depth.set(depth);
+        }
+        Ok(Level { usage: self.usage })
+    }
+}
+
+impl fmt::Debug for Context<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Context")
+            .field("node", &self.node)
+            .field("position", &self.position)
+            .field("size", &self.size)
+            .field("limits", &self.limits)
+            .field("steps", &self.usage.map(|usage| usage.steps.get()))
+            .field("depth", &self.usage.map(|usage| usage.depth.get()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolves `prefix` with `namespaces`, falling back to the built-in binding
+/// of `xml`.
+pub(crate) fn resolve_prefix<'n>(
+    namespaces: &'n dyn NamespaceResolver,
+    prefix: &str,
+) -> Option<&'n str> {
+    namespaces
+        .namespace_uri(prefix)
+        .or_else(|| (prefix == "xml").then_some(XML_NAMESPACE_URI))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arity_accepts_its_range() {
+        assert!(Arity::exactly(0).accepts(0));
+        assert!(!Arity::exactly(0).accepts(1));
+        assert!(Arity::between(2, 3).accepts(3));
+        assert!(!Arity::between(2, 3).accepts(1));
+        assert!(Arity::at_least(2).accepts(200));
+        assert!(!Arity::at_least(2).accepts(1));
+    }
+
+    #[test]
+    fn the_xml_prefix_is_always_bound() {
+        let doc = Document::default();
+        let ctx = Context::new(&doc);
+        assert_eq!(ctx.namespace_uri("xml"), Some(XML_NAMESPACE_URI));
+        assert_eq!(ctx.namespace_uri("a"), None);
+
+        let mut namespaces = Namespaces::new();
+        namespaces.insert("a", "urn:a");
+        let ctx = ctx.with_namespaces(&namespaces);
+        assert_eq!(ctx.namespace_uri("a"), Some("urn:a"));
+        assert_eq!(ctx.namespace_uri("xml"), Some(XML_NAMESPACE_URI));
+    }
+
+    #[test]
+    fn variables_replace_earlier_bindings_and_keep_namespaces_apart() {
+        let mut variables = Variables::new();
+        variables.insert("x", Value::Number(1.0));
+        variables.insert("x", Value::Number(2.0));
+        variables.insert_ns("urn:a", "x", Value::Number(3.0));
+        let plain = ExpandedName {
+            namespace: None,
+            local: "x",
+        };
+        let in_a = ExpandedName {
+            namespace: Some("urn:a"),
+            local: "x",
+        };
+        assert_eq!(variables.variable(plain), Some(&Value::Number(2.0)));
+        assert_eq!(variables.variable(in_a), Some(&Value::Number(3.0)));
+    }
+
+    #[test]
+    fn nothing_is_counted_outside_an_evaluation() {
+        let doc = Document::default();
+        let ctx = Context::new(&doc).with_limits(EvalLimits {
+            max_steps: 0,
+            max_node_set_size: 0,
+            max_depth: 0,
+        });
+        assert_eq!(ctx.charge(1_000), Ok(()));
+        assert!(ctx.enter().is_ok());
+
+        let usage = Usage::default();
+        let counting = ctx.counting_in(&usage);
+        assert_eq!(
+            counting.charge(1),
+            Err(XPathError::EvalLimitExceeded {
+                what: "steps",
+                max: 0
+            })
+        );
+        assert_eq!(usage.steps.get(), 1);
+    }
+
+    #[test]
+    fn depth_goes_back_down_and_a_failed_enter_changes_nothing() {
+        let doc = Document::default();
+        let ctx = Context::new(&doc).with_limits(EvalLimits {
+            max_depth: 2,
+            ..EvalLimits::secure_defaults()
+        });
+        let usage = Usage::default();
+        let ctx = ctx.counting_in(&usage);
+        let first = ctx.enter().unwrap();
+        let second = ctx.enter().unwrap();
+        assert_eq!(
+            *ctx.enter().unwrap_err(),
+            XPathError::EvalLimitExceeded {
+                what: "levels of nesting",
+                max: 2
+            }
+        );
+        assert_eq!(usage.depth.get(), 2);
+        drop(second);
+        drop(first);
+        assert_eq!(usage.depth.get(), 0);
+        // A nested evaluation keeps counting where the outer one is.
+        let inner = Usage::default();
+        assert!(std::ptr::eq(ctx.counting_in(&inner).usage.unwrap(), &usage));
+        assert_eq!(usage.steps.get(), 3);
+    }
+}
