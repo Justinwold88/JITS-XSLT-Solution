@@ -1,0 +1,66 @@
+name: Conformance Dashboard
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  measure-and-build:
+    name: Run Conformance & Build Dashboard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install xsltproc
+        run: sudo apt-get update && sudo apt-get install -y xsltproc
+      - name: Build release CLI
+        run: cargo build --release -p jits-xslt-cli
+      - name: Fetch W3C XSLT test collection (not committed to repo)
+        run: git clone --depth 1 https://github.com/w3c/xslt30-test.git conformance-suite/w3c-xslt
+      - name: Run XSLT 1.0 conformance subset
+        run: |
+          python3 scripts/conformance.py \
+            --suite-dir conformance-suite/w3c-xslt \
+            --engine target/release/jits-xslt \
+            --out dashboard/dist/conformance.json
+      - name: Run libxslt differential harness
+        run: |
+          python3 scripts/diff_libxslt.py \
+            --corpus-dir tests/fixtures \
+            --engine target/release/jits-xslt \
+            --out dashboard/dist/differential.json
+      - name: Generate static dashboard HTML
+        run: |
+          python3 scripts/build_dashboard.py \
+            --conformance dashboard/dist/conformance.json \
+            --differential dashboard/dist/differential.json \
+            --out dashboard/dist/index.html \
+            --commit "${GITHUB_SHA}"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dashboard/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: measure-and-build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,38 @@
+[package]
+name = "jits-xslt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+jits-xslt-tree = { path = "../crates/jits-xslt-tree" }
+jits-xslt-xpath = { path = "../crates/jits-xslt-xpath" }
+jits-xslt-core = { path = "../crates/jits-xslt-core" }
+
+[[bin]]
+name = "parse_xml"
+path = "fuzz_targets/parse_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_xpath"
+path = "fuzz_targets/parse_xpath.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compile_xslt"
+path = "fuzz_targets/compile_xslt.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
