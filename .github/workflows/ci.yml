@@ -59,6 +59,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify #![forbid(unsafe_code)] in core crates
+        run: python3 scripts/check_safety.py
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
@@ -78,7 +80,7 @@ jobs:
       - name: Build CLI
         run: cargo build -p jits-xslt-cli
       - name: Verify Python harness syntax
-        run: python3 -m py_compile scripts/conformance.py scripts/diff_libxslt.py scripts/build_dashboard.py
+        run: python3 -m py_compile scripts/conformance.py scripts/diff_libxslt.py scripts/build_dashboard.py scripts/check_safety.py
       - name: Run differential smoke check against xsltproc
         run: |
           python3 scripts/diff_libxslt.py \

@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root xmlns:p1="https://example.org/ns" xmlns:p2="https://example.org/ns" p1:a="1" p2:a="2"/>

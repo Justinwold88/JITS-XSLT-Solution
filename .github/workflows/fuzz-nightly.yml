@@ -1,0 +1,30 @@
+name: Nightly Fuzz Smoke
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse_xml, parse_xpath, compile_xslt]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed parse_xml corpus with real-world and hostile XML fixtures
+        if: matrix.target == 'parse_xml'
+        run: |
+          mkdir -p fuzz/corpus/parse_xml
+          cp corpus/*.xml tests/security/xml/*.xml fuzz/corpus/parse_xml/
+      - name: Run timed fuzz burst (30s)
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=30
