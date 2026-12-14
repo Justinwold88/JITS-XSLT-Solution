@@ -11,7 +11,139 @@ import sys
 from pathlib import Path
 
 
-def render_html(conformance: dict, differential: dict, commit_sha: str) -> str:
+def pct_text(passed: int, applicable: int) -> str:
+    return f"{passed * 100.0 / applicable:.1f}%" if applicable > 0 else "—"
+
+
+def render_xpath_section(xpath: dict | None, xpath_diff: dict | None) -> str:
+    """The XPath 1.0 part of the page (Gate 2): the suite's score and section
+    breakdown from xpath-conformance.json, and the libxml2 comparison from
+    xpath-differential.json. Either report may be missing."""
+    esc = html.escape
+    if xpath is None:
+        return """
+    <h2>XPath 1.0 (Gate 2)</h2>
+    <p class="sub">The XPath 1.0 conformance report was not produced in this run.</p>"""
+
+    totals = xpath.get("totals", {})
+    applicable = totals.get("applicable", 0)
+    passed = totals.get("passed", 0)
+    threshold = f"{float(xpath.get('threshold_pct', 90)):g}"
+    gate = "&#10003; Passed" if xpath.get("gate_passed") else "&#10007; Failed"
+
+    tiles = [
+        f"""<div class="card">
+        <div class="kpi">{xpath.get('pass_rate_pct', 0.0):.2f}%</div>
+        <div class="label">XPath 1.0 conformance ({passed} / {applicable} cases)</div>
+      </div>""",
+        f"""<div class="card">
+        <div class="kpi">{gate}</div>
+        <div class="label">Gate: at least {threshold}% overall and in every section</div>
+      </div>""",
+    ]
+    if xpath_diff is not None:
+        suite = xpath_diff.get("suite", {})
+        corpus = xpath_diff.get("corpus", {})
+        tiles.append(f"""<div class="card">
+        <div class="kpi">{suite.get('unexplained', 0) + len(suite.get('stale', []))}</div>
+        <div class="label">Unexplained libxml2 divergences ({suite.get('explained', 0)} known, each citing the spec)</div>
+      </div>""")
+        tiles.append(f"""<div class="card">
+        <div class="kpi">{corpus.get('parity_pct', 0.0):.1f}%</div>
+        <div class="label">Corpus XPath parity with libxml2 ({corpus.get('matched', 0)} / {corpus.get('evaluations', 0)} evaluations)</div>
+      </div>""")
+
+    # "sections" keeps the suite's order; "categories" is the same counts by
+    # title, the key the XSLT report uses.
+    sections = xpath.get("sections") or [
+        {"title": title, **stats} for title, stats in xpath.get("categories", {}).items()
+    ]
+    rows = []
+    for stats in sections:
+        title = stats.get("title", "")
+        app = stats.get("applicable", 0)
+        rows.append(
+            f"<tr><td>{esc(title)}</td>"
+            f"<td class=\"num\">{stats.get('passed', 0)}</td><td class=\"num\">{stats.get('failed', 0)}</td>"
+            f"<td class=\"num\">{app}</td><td class=\"num\">{stats.get('skipped', 0)}</td>"
+            f"<td class=\"num\"><strong>{pct_text(stats.get('passed', 0), app)}</strong></td></tr>"
+        )
+    section_table = "\n".join(rows) or '<tr><td colspan="6">No sections recorded.</td></tr>'
+
+    tallies = xpath.get("coverage", {})
+    order = ["axes", "node_tests", "abbreviations", "operators", "functions"]
+    names = [n for n in order if n in tallies] + [n for n in tallies if n not in order]
+    coverage = " &middot; ".join(
+        f"{esc(name.replace('_', ' '))} {tallies[name].get('covered', 0)}"
+        f"/{tallies[name].get('required', 0)}"
+        for name in names
+    )
+
+    failures = xpath.get("failures", [])
+    failure_rows = "\n".join(
+        f"<tr><td><code>{esc(str(f.get('id', '')))}</code></td><td>{esc(str(f.get('category', '')))}</td>"
+        f"<td><code>{esc(str(f.get('expr', '')))}</code></td></tr>"
+        for f in failures[:50]
+    )
+    failure_html = (
+        f"""
+    <h3>Failing cases</h3>
+    <table>
+      <thead><tr><th>Case</th><th>Section</th><th>Expression</th></tr></thead>
+      <tbody>
+        {failure_rows}
+      </tbody>
+    </table>"""
+        if failures
+        else ""
+    )
+
+    diff_html = ""
+    if xpath_diff is not None:
+        suite = xpath_diff.get("suite", {})
+        corpus = xpath_diff.get("corpus", {})
+        reference = xpath_diff.get("reference", {})
+        known_rows = "\n".join(
+            f"<tr><td>{esc(str(entry.get('summary', '')))}</td>"
+            f"<td><a href=\"{esc(str(entry.get('spec_url', '')))}\">{esc(str(entry.get('spec', '')))}</a></td>"
+            f"<td class=\"num\">{len(entry.get('cases', []))}</td></tr>"
+            for entry in suite.get("known_divergences", [])
+        ) or '<tr><td colspan="3">None.</td></tr>'
+        diff_html = f"""
+    <h3>Known libxml2 divergences</h3>
+    <p class="sub">libxml2 {esc(str(reference.get('libxml2', '?')))} (lxml {esc(str(reference.get('lxml', '?')))}) on the same cases: {suite.get('matched', 0)} of {suite.get('compared', 0)} compared cases give the same result; every other case is listed here with the rule of the Recommendation libxml2 breaks.</p>
+    <table>
+      <thead><tr><th>libxml2 behaviour</th><th>Rule broken</th><th>Cases</th></tr></thead>
+      <tbody>
+        {known_rows}
+      </tbody>
+    </table>
+    <p class="sub after-table">Real-world corpus: {corpus.get('expressions', 0)} pure XPath expressions from {corpus.get('stylesheets', 0)} stylesheets, each evaluated at the root and every element of its input document: {corpus.get('matched', 0)} of {corpus.get('evaluations', 0)} evaluations give libxml2's result.</p>"""
+
+    return f"""
+    <h2>XPath 1.0 (Gate 2)</h2>
+    <p class="sub">Source: {esc(str(xpath.get('suite', 'XPath 1.0 conformance suite')))} &middot; Updated {esc(str(xpath.get('generated_at', '')))}</p>
+    <section class="grid">
+      {"".join(tiles)}
+    </section>
+    <table>
+      <thead>
+        <tr><th>Section</th><th>Passed</th><th>Failed</th><th>Applicable</th><th>Skipped</th><th>Pass Rate</th></tr>
+      </thead>
+      <tbody>
+        {section_table}
+      </tbody>
+    </table>
+    <p class="sub after-table">The cases use {coverage} of XPath 1.0.</p>{failure_html}{diff_html}"""
+
+
+def render_html(
+    conformance: dict,
+    differential: dict,
+    commit_sha: str,
+    xpath: dict | None = None,
+    xpath_diff: dict | None = None,
+) -> str:
     totals = conformance.get("totals", {"applicable": 0, "passed": 0, "failed": 0, "skipped": 0})
     pct = conformance.get("pass_rate_pct", 0.0)
     diff_pct = differential.get("parity_pct", 0.0)
@@ -34,6 +166,12 @@ def render_html(conformance: dict, differential: dict, commit_sha: str) -> str:
             f"<td><strong>{cpct}</strong></td></tr>"
         )
     cat_table = "\n".join(cat_rows) or '<tr><td colspan="6">No categories recorded yet.</td></tr>'
+    xpath_section = render_xpath_section(xpath, xpath_diff)
+    xpath_links = ""
+    if xpath is not None:
+        xpath_links += ' &middot; <a href="xpath-conformance.json">xpath-conformance.json</a>'
+    if xpath_diff is not None:
+        xpath_links += ' &middot; <a href="xpath-differential.json">xpath-differential.json</a>'
 
     return f"""<!doctype html>
 <html lang="en">
@@ -57,6 +195,9 @@ def render_html(conformance: dict, differential: dict, commit_sha: str) -> str:
     table {{ width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }}
     th, td {{ text-align: left; padding: 0.65rem 0.9rem; border-bottom: 1px solid var(--border); }}
     th {{ font-size: 0.85rem; color: var(--muted); }}
+    td.num {{ font-variant-numeric: tabular-nums; }}
+    .after-table {{ margin-top: 0.75rem; }}
+    h2 {{ margin-top: 2.5rem; }}
     footer {{ margin-top: 2rem; color: var(--muted); font-size: 0.85rem; }}
     a {{ color: var(--accent); }}
   </style>
@@ -95,14 +236,23 @@ def render_html(conformance: dict, differential: dict, commit_sha: str) -> str:
         {cat_table}
       </tbody>
     </table>
+{xpath_section}
 
     <footer>
-      <p>Generated automatically by GitHub Actions on <a href="https://github.com/Justinwold88/JITS-XSLT-Solution">Justinwold88/JITS-XSLT-Solution</a>. Raw reports: <a href="conformance.json">conformance.json</a> &middot; <a href="differential.json">differential.json</a>.</p>
+      <p>Generated automatically by GitHub Actions on <a href="https://github.com/Justinwold88/JITS-XSLT-Solution">Justinwold88/JITS-XSLT-Solution</a>. Raw reports: <a href="conformance.json">conformance.json</a> &middot; <a href="differential.json">differential.json</a>{xpath_links}.</p>
     </footer>
   </main>
 </body>
 </html>
 """
+
+
+def load_optional(path: Path | None) -> dict | None:
+    """A JSON report, or None when it was not given or not produced (a step
+    that failed before writing it must not stop the dashboard)."""
+    if path is None or not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def main() -> int:
@@ -111,12 +261,26 @@ def main() -> int:
     parser.add_argument("--differential", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA", "local"))
+    parser.add_argument(
+        "--xpath-conformance",
+        type=Path,
+        help="the XPath 1.0 report of xpath-conformance --out (skipped if missing)",
+    )
+    parser.add_argument(
+        "--xpath-differential",
+        type=Path,
+        help="the report of scripts/diff_xpath_libxml2.py --out (skipped if missing)",
+    )
     args = parser.parse_args()
 
     conf = json.loads(args.conformance.read_text(encoding="utf-8"))
     diff = json.loads(args.differential.read_text(encoding="utf-8"))
+    xpath = load_optional(args.xpath_conformance)
+    xpath_diff = load_optional(args.xpath_differential)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(render_html(conf, diff, args.commit), encoding="utf-8")
+    args.out.write_text(
+        render_html(conf, diff, args.commit, xpath, xpath_diff), encoding="utf-8"
+    )
     print(f"Wrote dashboard to {args.out}")
     return 0
 

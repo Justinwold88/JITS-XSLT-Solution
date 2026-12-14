@@ -79,6 +79,34 @@ jobs:
           path: target/conformance/
           if-no-files-found: ignore
 
+  xpath-differential:
+    name: XPath Differential vs libxml2
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the pinned lxml (bundles libxml2 2.14.6)
+        run: python -m pip install --require-hashes -r scripts/requirements-xpath-diff.txt
+      - name: Build the XPath conformance runner
+        run: cargo build -p jits-xslt-conformance
+      - name: Compare the suite and the real-world corpus with libxml2
+        run: |
+          python scripts/diff_xpath_libxml2.py \
+            --runner target/debug/xpath-conformance \
+            --commit "${GITHUB_SHA}" \
+            --out target/conformance/xpath-differential.json
+      - name: Keep the differential report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xpath-differential
+          path: target/conformance/xpath-differential.json
+          if-no-files-found: ignore
+
   wasm:
     name: Build (wasm32)
     runs-on: ubuntu-latest
@@ -116,7 +144,7 @@ jobs:
       - name: Build CLI
         run: cargo build -p jits-xslt-cli
       - name: Verify Python harness syntax
-        run: python3 -m py_compile scripts/conformance.py scripts/diff_libxslt.py scripts/build_dashboard.py scripts/check_safety.py
+        run: python3 -m py_compile scripts/conformance.py scripts/diff_libxslt.py scripts/diff_xpath_libxml2.py scripts/build_dashboard.py scripts/check_safety.py
       - name: Run differential smoke check against xsltproc
         run: |
           python3 scripts/diff_libxslt.py \

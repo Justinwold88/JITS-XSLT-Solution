@@ -10,9 +10,11 @@ use std::process::{Command, ExitCode};
 use std::time::SystemTime;
 
 use jits_xslt_conformance::paths::node_path;
-use jits_xslt_conformance::report::{utc_timestamp, Report};
+use jits_xslt_conformance::report::{result_json, utc_timestamp, Report};
+use jits_xslt_conformance::run::evaluate_query;
 use jits_xslt_conformance::suite;
 use jits_xslt_tree::{XmlParser, XmlRsParser};
+use serde_json::json;
 
 const USAGE: &str = "\
 Usage: xpath-conformance [OPTIONS]
@@ -31,6 +33,9 @@ Options:
                          `git rev-parse HEAD`, else \"unknown\"]
   --paths <XML>          Print the canonical path of every node of an XML
                          file, for writing expected node-sets, and exit
+  --queries <FILE>       Evaluate the queries in FILE instead of the suite
+                         (see suite::load_queries) and exit
+  --query-results <FILE> Where --queries writes the results
   -h, --help             Print this help
 
 Exit status: 0 if the gate passes, 1 if it fails, 2 if the arguments or the
@@ -39,6 +44,8 @@ suite are wrong.";
 #[derive(Debug)]
 struct Options {
     paths: Option<PathBuf>,
+    queries: Option<PathBuf>,
+    query_results: Option<PathBuf>,
     suite: PathBuf,
     out: Option<PathBuf>,
     results: Option<PathBuf>,
@@ -49,6 +56,8 @@ struct Options {
 fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut options = Options {
         paths: None,
+        queries: None,
+        query_results: None,
         suite: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/xpath"),
         out: None,
         results: None,
@@ -69,6 +78,8 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             "--results" => options.results = Some(value()?.into()),
             "--commit" => options.commit = Some(value()?),
             "--paths" => options.paths = Some(value()?.into()),
+            "--queries" => options.queries = Some(value()?.into()),
+            "--query-results" => options.query_results = Some(value()?.into()),
             "--min-pass-rate" => {
                 let text = value()?;
                 options.min_pass_rate = text
@@ -79,6 +90,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             }
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if options.queries.is_some() != options.query_results.is_some() {
+        return Err("--queries and --query-results go together".to_owned());
     }
     Ok(Some(options))
 }
@@ -127,9 +141,36 @@ fn print_paths(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Evaluates every query in `file` and writes the results to `out`.
+fn run_queries(file: &Path, out: &Path, commit: &str) -> Result<(), String> {
+    let queries = suite::load_queries(file).map_err(|e| e.to_string())?;
+    let mut results = Vec::new();
+    for (id, query) in &queries.queries {
+        let actual = evaluate_query(query, &queries.documents)
+            .map_err(|e| format!("query {id} cannot be run: {}", e.0))?;
+        results.push(json!({ "id": id, "result": result_json(&actual) }));
+    }
+    let count = results.len();
+    write_json(
+        out,
+        &json!({
+            "engine": format!("jits-xslt-xpath {}", env!("CARGO_PKG_VERSION")),
+            "commit": commit,
+            "results": results,
+        }),
+    )?;
+    println!("Evaluated {count} queries from {}", file.display());
+    Ok(())
+}
+
 fn run(options: &Options) -> Result<bool, String> {
     if let Some(file) = &options.paths {
         print_paths(file)?;
+        return Ok(true);
+    }
+    if let (Some(file), Some(out)) = (&options.queries, &options.query_results) {
+        let commit = options.commit.clone().unwrap_or_else(current_commit);
+        run_queries(file, out, &commit)?;
         return Ok(true);
     }
     let suite = suite::load(&options.suite).map_err(|e| e.to_string())?;

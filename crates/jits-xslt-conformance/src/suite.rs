@@ -264,6 +264,66 @@ pub fn load(dir: &Path) -> Result<Suite, SuiteError> {
     })
 }
 
+/// Expressions to evaluate with no expected result: the real-world corpus
+/// queries that `scripts/diff_xpath_libxml2.py` compares with libxml2.
+#[derive(Debug)]
+pub struct Queries {
+    /// Every document a query uses, parsed, by file name.
+    pub documents: BTreeMap<String, Document>,
+    /// The queries and their ids, in file order.
+    pub queries: Vec<(String, Query)>,
+}
+
+/// Loads a query file: `{"documents": "DIR", "queries": [...]}`, where `DIR`
+/// is relative to the query file's directory and each query has an `id` and
+/// the keys of a case that say what to evaluate and where (`expr`, `doc`,
+/// `context`, `namespaces` and the others of [`Query`]).
+///
+/// # Errors
+///
+/// Returns a [`SuiteError`] for a file that cannot be read or does not
+/// follow the format, a duplicate id, or a document that does not parse.
+pub fn load_queries(file: &Path) -> Result<Queries, SuiteError> {
+    let dir = file.parent().unwrap_or_else(|| Path::new(""));
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let json = read_json(dir, &name)?;
+    let mut fields = Fields::new(&json, &name, None)?;
+    let folder = fields
+        .string("documents")?
+        .ok_or_else(|| fields.error("a query file needs \"documents\"".to_owned()))?;
+    let items = fields
+        .array("queries")?
+        .ok_or_else(|| fields.error("a query file needs a \"queries\" array".to_owned()))?;
+    fields.finish()?;
+
+    let mut queries = Vec::new();
+    let mut ids = BTreeSet::new();
+    for item in items {
+        let id = item
+            .get("id")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| SuiteError {
+                file: name.clone(),
+                case: None,
+                message: format!("a query needs a string \"id\": {item}"),
+            })?;
+        let mut fields = Fields::new(item, &name, Some(&id))?;
+        fields.string("id")?;
+        let query = query(&mut fields, &Defaults::default())?;
+        fields.finish()?;
+        if !ids.insert(id.clone()) {
+            return Err(fields.error("the id is used more than once".to_owned()));
+        }
+        queries.push((id, query));
+    }
+    let documents = load_documents(dir, &folder, queries.iter().map(|(_, query)| query))?;
+    Ok(Queries { documents, queries })
+}
+
 /// Parses every document `queries` name, from `dir/folder`, once each.
 fn load_documents<'q>(
     dir: &Path,
