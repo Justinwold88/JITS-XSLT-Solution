@@ -6,6 +6,7 @@ members = [
     "crates/jits-xslt-core",
     "crates/jits-xslt-cli",
     "crates/jits-xslt-wasm",
+    "crates/jits-xslt-conformance",
 ]
 
 [workspace.package]

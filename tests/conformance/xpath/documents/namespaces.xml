@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Namespaces: a default namespace, prefixes, a prefix bound to two
+     different URIs in different places, and xmlns="" undeclaring the
+     default namespace. -->
+<root xmlns="urn:default" xmlns:a="urn:a" xmlns:b="urn:b"
+  ><item a:attr="1" attr="2"
+    ><a:child b:x="3"
+      ><b:leaf/></a:child
+    ><plain xmlns=""
+      ><a:nested/></plain
+  ></item
+  ><a:item xmlns:a="urn:a2" xmlns:c="urn:c"
+    ><c:leaf/></a:item
+  ><other xml:lang="en" xml:space="preserve"/></root>

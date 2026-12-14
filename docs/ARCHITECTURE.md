@@ -15,6 +15,7 @@
 | `jits-xslt-core` | Engine | Forbidden | Stylesheet compiler (pre-resolved names, `xsl:key` indexes, sorted template priorities), execution engine, resource loader trait, and XML/HTML/text serializers. |
 | `jits-xslt-cli` | Front end | Forbidden | `xsltproc`-style command-line interface and filesystem `ResourceLoader` implementation. |
 | `jits-xslt-wasm` | Front end | Scoped to `wasm-bindgen` glue | `wasm-bindgen` exports powering the drop-in browser `XSLTProcessor` polyfill. |
+| `jits-xslt-conformance` | Test tooling (not published) | Forbidden | XPath 1.0 conformance runner: loads the declarative suite in `tests/conformance/xpath`, evaluates every case with `jits-xslt-xpath`, writes the dashboard's JSON report, and fails CI below a 90% pass rate. |
 | `jits-xslt-py` *(Phase 5)* | Front end | Scoped to PyO3 | Python package targeting `lxml` / Python XSLT users. |
 | `jits-xslt-c` *(Phase 5)* | Front end | Scoped to FFI | C ABI covering `libxslt`'s most-used entry points. |
 

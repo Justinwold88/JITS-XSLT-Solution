@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- IDs, languages, defaulted attributes and entities. The internal subset
+     declares `key` an ID, gives `status` a default and defines an entity. -->
+<!DOCTYPE catalog [
+  <!ATTLIST item key ID #IMPLIED>
+  <!ATTLIST item status CDATA "active">
+  <!ENTITY company "Acme &#38;#38; Co">
+]>
+<catalog xml:lang="en"
+  ><item key="k1" xml:lang="en-US">One</item
+  ><item key="  k2  ">Two &company;</item
+  ><item key="k3" status="retired" xml:lang="DE"
+    ><note xml:lang="">untagged</note
+    ><note>German</note
+  ></item
+  ><item xml:id="x1">Four</item
+  ><ref>k1 k3</ref
+  ><ref>  k2
+	k1  </ref
+  ><ref>k1&#xA0;k2</ref
+  ><attrs tab="a	b" ref="a&#9;b" nl="a
+b" spaces="  a  b  "
+/></catalog>
