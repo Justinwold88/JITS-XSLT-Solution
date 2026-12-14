@@ -10,3 +10,4 @@ This directory tracks major technical decisions for **JITS-XSLT-Solution**.
 | [ADR-0004](0004-libxslt-error-parity-and-security.md) | `libxslt` Error-Recovery Parity & Secure-by-Default Execution | Accepted |
 | [ADR-0005](0005-sync-core-resource-loader.md) | Synchronous Core `ResourceLoader` Trait vs. Async Browser Fetch | Accepted |
 | [ADR-0006](0006-multi-document-node-ref.md) | Multi-Document Node References (`NodeRef`) and `DocumentStore` | Accepted |
+| [ADR-0007](0007-xslt-compiled-ir-and-patterns.md) | Compiled XSLT 1.0 Stylesheet IR and Bottom-Up Pattern Matching | Accepted |
