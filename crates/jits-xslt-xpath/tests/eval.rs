@@ -11,8 +11,9 @@ use jits_xslt_tree::{
     DocId, Document, DocumentPool, DocumentStore, NodeId, NodeKind, NodeRef, XmlParser, XmlRsParser,
 };
 use jits_xslt_xpath::{
-    evaluate, parse, Arity, CompiledExpr, Context, EvalLimits, ExpandedName, FunctionResolver,
-    NamespaceResolver, Namespaces, NativeFunction, Value, Variables, XPathError, XPathFunction,
+    evaluate, parse, Arity, CompiledExpr, Context, CoreFunctions, EvalLimits, ExpandedName,
+    FunctionResolver, NamespaceResolver, Namespaces, NativeFunction, Value, Variables, XPathError,
+    XPathFunction,
 };
 
 /// Written without line breaks between tags, so every text node below is one
@@ -33,35 +34,9 @@ const XML: &str = concat!(
 
 // ----- test functions -------------------------------------------------------
 //
-// The real core library comes in Step 2.5. These few show how functions plug
-// in, and give the tests `position()`, `last()` and friends.
-
-static POSITION: NativeFunction = NativeFunction::new(Arity::exactly(0), |ctx, _| {
-    Ok(Value::Number(ctx.position() as f64))
-});
-static LAST: NativeFunction = NativeFunction::new(Arity::exactly(0), |ctx, _| {
-    Ok(Value::Number(ctx.size() as f64))
-});
-static COUNT: NativeFunction = NativeFunction::new(Arity::exactly(1), |_, args| match &args[0] {
-    Value::NodeSet(nodes) => Ok(Value::Number(nodes.len() as f64)),
-    other => Err(XPathError::TypeError {
-        context: "the argument of count()".to_owned(),
-        expected: "a node-set",
-        found: other.type_name(),
-    }),
-});
-static NOT: NativeFunction = NativeFunction::new(Arity::exactly(1), |_, args| {
-    Ok(Value::Boolean(!args[0].to_boolean()))
-});
-static TRUE: NativeFunction =
-    NativeFunction::new(Arity::exactly(0), |_, _| Ok(Value::Boolean(true)));
-static STRING: NativeFunction = NativeFunction::new(Arity::between(0, 1), |ctx, args| {
-    match args.first() {
-        Some(value) => ctx.string(value),
-        None => ctx.string_value(ctx.node()),
-    }
-    .map(Value::String)
-});
+// Functions in the `ext` namespace that exercise the plumbing. Every other
+// name goes to the core library, the way an XSLT resolver will hand it the
+// names it does not know.
 /// `ext:echo(x)` returns its argument.
 static ECHO: NativeFunction =
     NativeFunction::new(Arity::exactly(1), |_, mut args| Ok(args.remove(0)));
@@ -101,18 +76,12 @@ struct TestFunctions;
 impl FunctionResolver for TestFunctions {
     fn function(&self, name: ExpandedName<'_>) -> Option<&dyn XPathFunction> {
         let function: &'static NativeFunction = match (name.namespace, name.local) {
-            (None, "position") => &POSITION,
-            (None, "last") => &LAST,
-            (None, "count") => &COUNT,
-            (None, "not") => &NOT,
-            (None, "true") => &TRUE,
-            (None, "string") => &STRING,
             (Some("urn:ext"), "echo") => &ECHO,
             (Some("urn:ext"), "reverse") => &REVERSE,
             (Some("urn:ext"), "spin") => &SPIN,
             (Some("urn:ext"), "concat") => &CONCAT,
             (Some("urn:ext"), "evaluate") => &EVALUATE,
-            _ => return None,
+            _ => return CoreFunctions::find(name),
         };
         Some(function)
     }
@@ -1240,8 +1209,10 @@ fn every_corpus_expression_evaluates_against_its_input_document() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "xsl"))
         .collect();
     stylesheets.sort();
-    let (mut expressions, mut needs_functions_or_variables) = (0, 0);
+    let (mut expressions, mut needs_xslt) = (0, 0);
     let (mut evaluations, mut nodes_selected) = (0, 0);
+    // How many evaluations gave a string, a number and a boolean.
+    let mut other_results = [0; 3];
     for xsl_path in &stylesheets {
         let xsl = parser
             .parse(&fs::read_to_string(xsl_path).unwrap())
@@ -1275,9 +1246,11 @@ fn every_corpus_expression_evaluates_against_its_input_document() {
                     evaluations += 1;
                     match evaluate(&expr, &ctx.with_node(NodeRef::primary(node))) {
                         Ok(Value::NodeSet(nodes)) => nodes_selected += nodes.len(),
-                        Ok(_) => {}
-                        // The core functions arrive in Step 2.5 and XSLT
-                        // variables in Step 3.
+                        Ok(Value::String(_)) => other_results[0] += 1,
+                        Ok(Value::Number(_)) => other_results[1] += 1,
+                        Ok(Value::Boolean(_)) => other_results[2] += 1,
+                        // XSLT's own functions (`key()`, `format-number()`)
+                        // and its variables arrive in Step 3.
                         Err(
                             XPathError::UnknownFunction { .. }
                             | XPathError::UndefinedVariable { .. },
@@ -1287,15 +1260,16 @@ fn every_corpus_expression_evaluates_against_its_input_document() {
                         Err(other) => panic!("{}: {source:?} failed: {other}", xsl_path.display()),
                     }
                 }
-                needs_functions_or_variables += usize::from(needs);
+                needs_xslt += usize::from(needs);
             }
         }
     }
     assert_eq!(stylesheets.len(), 20);
     assert_eq!(expressions, 78);
     // Counted when this test was written. A corpus change moves them, and so
-    // do the core functions in Step 2.5.
+    // do XSLT's functions and variables in Step 3.
     assert_eq!(evaluations, 641);
     assert_eq!(nodes_selected, 153);
-    assert_eq!(needs_functions_or_variables, 16);
+    assert_eq!(other_results, [24, 25, 4]);
+    assert_eq!(needs_xslt, 10);
 }

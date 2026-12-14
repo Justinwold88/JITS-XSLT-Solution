@@ -143,7 +143,7 @@ fn string_value(docs: &dyn DocumentStore, node: NodeRef) -> String {
 /// four XML whitespace characters only. The result is the nearest double, as
 /// IEEE 754 rounding requires, so a very long digit string gives infinity.
 pub(crate) fn string_to_number(s: &str) -> f64 {
-    let s = s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let s = s.trim_matches(is_xml_whitespace);
     let digits = s.strip_prefix('-').unwrap_or(s);
     let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
     let all_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
@@ -155,6 +155,13 @@ pub(crate) fn string_to_number(s: &str) -> f64 {
     } else {
         f64::NAN
     }
+}
+
+/// Whether `c` is XML whitespace (the `S` production): space, tab, carriage
+/// return or line feed. XPath means these four wherever it says whitespace;
+/// Rust's `char::is_whitespace` would also take a no-break space and others.
+pub(crate) fn is_xml_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
 /// Writes a number the way XPath `string()` does (§4.2): `NaN`, `Infinity`,
