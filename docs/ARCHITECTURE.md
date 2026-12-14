@@ -32,6 +32,14 @@
 - `EngineConfig::secure_defaults()` disables external resource loading and enforces maximum document size, node count, recursion depth, and output byte limits.
 - Continuous fuzzing (`cargo-fuzz` locally and OSS-Fuzz post-launch) targets XML parsing, XPath parsing, and XSLT compilation/execution.
 
+## Verification and Gates
+
+Each phase ends at a gate that CI measures. The public dashboard (<https://justinwold88.github.io/JITS-XSLT-Solution/>) is rebuilt by `.github/workflows/conformance.yml` on every push to `main` and once a day.
+
+- **Gate 2, XPath 1.0 (passed)**: `tests/conformance/xpath` holds declarative cases mapped to the sections of the XPath 1.0 Recommendation (§2 location paths, §3 expressions, §4 core functions, §5 data model, plus errors and resource limits). `jits-xslt-conformance` runs them on every pull request and every push to `main`, and fails CI when the suite, or any one section, passes fewer than 90% of its cases.
+- **libxml2 differential**: `scripts/diff_xpath_libxml2.py` compares every case, and every pure XPath expression of the 20 real-world corpus stylesheets, with libxml2 through a hash-pinned `lxml`. Corpus expressions must all match. Every suite difference must be listed in `tests/conformance/xpath/known_libxml2_divergences.json` with the rule of the Recommendation that libxml2 breaks; an unlisted difference, a stale entry or another libxml2 version fails CI.
+- **Gates 3 to 5, XSLT**: the XSLT 1.0 subset of the W3C XSLT test collection and the `libxslt` (`xsltproc`) differential harness over the same corpus.
+
 ## Architecture Decision Records
 
 All major design trade-offs are tracked in [`docs/adr/`](adr/README.md).
