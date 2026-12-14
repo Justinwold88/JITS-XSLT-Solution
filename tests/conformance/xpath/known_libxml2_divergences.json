@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "libxml2": "2.14.6",
+  "note": "Where libxml2's XPath 1.0 result differs from the Recommendation, as scripts/diff_xpath_libxml2.py finds it on this suite. Each entry quotes the rule libxml2 breaks and lists every case that shows it. A difference not listed here fails the check, and so does an entry whose case no longer differs. Verified against libxml2 2.14.6 (lxml 6.1.3); re-verify every entry before changing that version.",
+  "divergences": [
+    {
+      "id": "following-axis-from-attribute",
+      "summary": "following:: from an attribute skips its element's children",
+      "spec": "XPath 1.0 §2.2 and §5",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#axes",
+      "spec_text": "the following axis contains all nodes in the same document as the context node that are after the context node in document order, excluding any descendants and excluding attribute nodes and namespace nodes (§2.2); The attribute nodes and namespace nodes of an element occur before the children of the element. (§5)",
+      "libxml2_behavior": "xmlXPathNextFollowing starts from the attribute's element and goes on with that element's next sibling, so the element's children, which follow the attribute in document order and are not its descendants, are left out.",
+      "cases": ["2.2-following-of-attribute"]
+    },
+    {
+      "id": "namespace-node-for-undeclared-default",
+      "summary": "xmlns=\"\" gives a default namespace node with an empty URI",
+      "spec": "XPath 1.0 §5.4; Namespaces in XML 1.0 §6.2",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#namespace-nodes",
+      "spec_text": "Each element has an associated set of namespace nodes, one for each distinct namespace prefix that is in scope for the element (including the xml prefix, which is implicitly declared by the XML Namespaces Recommendation) and one for the default namespace if one is in scope for the element. (XPath §5.4); The attribute value in a default namespace declaration MAY be empty. This has the same effect, within the scope of the declaration, of there being no default namespace. (Namespaces in XML 1.0 §6.2)",
+      "libxml2_behavior": "The namespace axis lists every in-scope namespace declaration (xmlGetNsList), xmlns=\"\" included, so elements in its scope get a default namespace node whose string-value is empty.",
+      "cases": [
+        "2.2-namespace-undeclared-default",
+        "5.4-namespace-count-undeclared-default",
+        "5.4-namespace-inherited",
+        "5.4-all-namespace-nodes"
+      ]
+    },
+    {
+      "id": "prefixed-name-test-on-namespace-axis",
+      "summary": "namespace::p:name matches on the local part and ignores the prefix",
+      "spec": "XPath 1.0 §2.3 and §5.4",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#node-tests",
+      "spec_text": "A node test that is a QName is true if and only if the type of the node (see [5 Data Model]) is the principal node type and has an expanded-name equal to the expanded-name specified by the QName. (§2.3); A namespace node has an expanded-name: the local part is the namespace prefix (this is empty if the namespace node is for the default namespace); the namespace URI is always null. (§5.4)",
+      "libxml2_behavior": "On the namespace axis, xmlXPathNodeCollectAndTest compares a QName test's local part with the namespace node's prefix and ignores the test's own prefix, so namespace::d:a selects the namespace node for the prefix a although d:a expands to a name with a non-null namespace URI.",
+      "cases": ["2.2-namespace-prefixed-test"]
+    },
+    {
+      "id": "exponent-in-numbers",
+      "summary": "numbers with an exponent are accepted",
+      "spec": "XPath 1.0 §3.7 and §4.4",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#exprlex",
+      "spec_text": "[30] Number ::= Digits ('.' Digits?)? | '.' Digits (§3.7); a string that consists of optional whitespace followed by an optional minus sign followed by a Number followed by whitespace is converted to the IEEE 754 number that is nearest (according to the IEEE 754 round-to-nearest rule) to the mathematical value represented by the string; any other string is converted to NaN (§4.4)",
+      "libxml2_behavior": "xmlXPathCompNumber (number literals) and xmlXPathStringEvalNumber (number()) accept an exponent, e or E with an optional sign and digits, after the digits: 1.5e2 is 150 and number('1e2') is 100.",
+      "cases": ["3.5-no-exponent-syntax", "4.4-number-exponent"]
+    },
+    {
+      "id": "operator-name-prefix",
+      "summary": "div, mod, and, or are recognized at the start of a longer name",
+      "spec": "XPath 1.0 §3.7",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#exprlex",
+      "spec_text": "When tokenizing, the longest possible token is always returned. If there is a preceding token and the preceding token is not one of @, ::, (, [, , or an Operator, then a * must be recognized as a MultiplyOperator and an NCName must be recognized as an OperatorName.",
+      "libxml2_behavior": "The parser looks for operator names by their first letters (xmlXPathCompMultiplicativeExpr checks d, i, v) without checking that the name ends there, so 1 div2 parses as 1 div 2 instead of failing on the NCName div2, which is not an OperatorName.",
+      "cases": ["3.7-number-then-name"]
+    },
+    {
+      "id": "id-leading-whitespace",
+      "summary": "id() never matches the first ID of a list that starts with whitespace",
+      "spec": "XPath 1.0 §4.1",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#function-id",
+      "spec_text": "the string is split into a whitespace-separated list of tokens (whitespace is any sequence of characters matching the production S); the result is a node-set containing the elements in the same document as the context node that have a unique ID equal to any of the tokens in the list",
+      "libxml2_behavior": "xmlXPathGetElementsByIds skips the leading whitespace but copies the first token from the start of the string, whitespace included, so that token matches no ID. id('  k2  ') is empty and id(' k1 k3') finds only k3.",
+      "cases": [
+        "4.1-id-surrounding-whitespace",
+        "4.1-id-leading-whitespace-list",
+        "4.1-id-node-set-union"
+      ]
+    },
+    {
+      "id": "number-to-string",
+      "summary": "string() of a number keeps 15 significant digits and uses exponents",
+      "spec": "XPath 1.0 §4.2",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#function-string",
+      "spec_text": "if the number is an integer, the number is represented in decimal form as a Number with no decimal point and no leading zeros, preceded by a minus sign (-) if the number is negative; otherwise, the number is represented in decimal form as a Number including a decimal point with at least one digit before the decimal point and at least one digit after the decimal point ... as many, but only as many, more digits as are needed to uniquely distinguish the number from all other IEEE 754 numeric values",
+      "libxml2_behavior": "xmlXPathFormatNumber writes at most 15 significant digits (DBL_DIG), which cannot tell some doubles apart (0.1 + 0.2 prints as 0.3), and switches to exponent notation, which a Number cannot have, for magnitudes above 1e9 or below 1e-5 unless the value is an integer that fits in an int (1e20 prints as 1e+20).",
+      "cases": [
+        "4.2-string-shortest-digits",
+        "4.2-string-one-third",
+        "4.2-string-small-no-exponent",
+        "4.2-string-large-no-exponent",
+        "4.2-string-two-to-the-53"
+      ]
+    },
+    {
+      "id": "lang-at-namespace-node",
+      "summary": "lang() is false at a namespace node",
+      "spec": "XPath 1.0 §4.3 and §5.4",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#function-lang",
+      "spec_text": "The language of the context node is determined by the value of the xml:lang attribute on the context node, or, if the context node has no xml:lang attribute, by the value of the xml:lang attribute on the nearest ancestor of the context node that has an xml:lang attribute. (§4.3); The element is the parent of each of these namespace nodes; however, a namespace node is not a child of its parent element. (§5.4)",
+      "libxml2_behavior": "xmlXPathLangFunction looks for xml:lang by following ->parent from the context node. A namespace node is an xmlNs, which has no parent field, so the search never reaches its element and lang() is false.",
+      "cases": ["4.3-lang-namespace-node"]
+    },
+    {
+      "id": "number-parsing-not-correctly-rounded",
+      "summary": "numbers are not parsed to the nearest double",
+      "spec": "XPath 1.0 §4.4",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#function-number",
+      "spec_text": "a string that consists of optional whitespace followed by an optional minus sign followed by a Number followed by whitespace is converted to the IEEE 754 number that is nearest (according to the IEEE 754 round-to-nearest rule) to the mathematical value represented by the string",
+      "libxml2_behavior": "xmlXPathCompNumber and xmlXPathStringEvalNumber add the integer part and the fraction divided by a power of ten in double arithmetic, which is not correctly rounded: 0.49999999999999994, the largest double below 0.5, becomes 0.5, and round() of it then gives 1. (round() itself is right in 2.14.6.)",
+      "cases": [
+        "3.5-literal-nearest-double",
+        "4.4-number-nearest-double",
+        "4.4-round-just-below-half"
+      ]
+    },
+    {
+      "id": "namespace-nodes-after-attributes",
+      "summary": "namespace nodes are not ordered before attributes",
+      "spec": "XPath 1.0 §5",
+      "spec_url": "https://www.w3.org/TR/1999/REC-xpath-19991116/#data-model",
+      "spec_text": "The attribute nodes and namespace nodes of an element occur before the children of the element. The namespace nodes are defined to occur before the attribute nodes.",
+      "libxml2_behavior": "xmlXPathCmpNodesExt does not place namespace nodes in document order: any comparison with a namespace node answers 1 (a TODO in the code), so a sorted node-set can put an element's attribute before its namespace node.",
+      "cases": ["5.4-namespace-before-attributes"]
+    }
+  ]
+}

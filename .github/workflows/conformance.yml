@@ -26,8 +26,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install xsltproc
         run: sudo apt-get update && sudo apt-get install -y xsltproc
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the pinned lxml for the libxml2 XPath comparison
+        run: python -m pip install --require-hashes -r scripts/requirements-xpath-diff.txt
       - name: Build release CLI
         run: cargo build --release -p jits-xslt-cli
+      - name: Build the XPath conformance runner
+        run: cargo build --release -p jits-xslt-conformance
+      # The two XPath steps never stop the deploy: a failing gate or an
+      # unexplained divergence shows on the dashboard (ci.yml blocks it on PRs).
+      - name: Run the XPath 1.0 conformance suite
+        continue-on-error: true
+        run: |
+          target/release/xpath-conformance \
+            --min-pass-rate 90 \
+            --commit "${GITHUB_SHA}" \
+            --out dashboard/dist/xpath-conformance.json
+      - name: Compare XPath results with libxml2 (suite and real-world corpus)
+        continue-on-error: true
+        run: |
+          python scripts/diff_xpath_libxml2.py \
+            --runner target/release/xpath-conformance \
+            --commit "${GITHUB_SHA}" \
+            --out dashboard/dist/xpath-differential.json
       - name: Fetch W3C XSLT test collection (not committed to repo)
         run: git clone --depth 1 https://github.com/w3c/xslt30-test.git conformance-suite/w3c-xslt
       - name: Run XSLT 1.0 conformance subset
@@ -47,6 +70,8 @@ jobs:
           python3 scripts/build_dashboard.py \
             --conformance dashboard/dist/conformance.json \
             --differential dashboard/dist/differential.json \
+            --xpath-conformance dashboard/dist/xpath-conformance.json \
+            --xpath-differential dashboard/dist/xpath-differential.json \
             --out dashboard/dist/index.html \
             --commit "${GITHUB_SHA}"
       - uses: actions/configure-pages@v6

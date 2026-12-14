@@ -24,6 +24,7 @@ in any one section.
 | `cases/5-data-model.json` | §5: the seven node types, document order, and node-sets that span documents |
 | `cases/errors-and-limits.json` | Syntax errors, unknown names, type errors and the jits-xslt evaluation and parsing limits |
 | `documents/*.xml` | The documents the cases run against |
+| `known_libxml2_divergences.json` | Every case where libxml2 gives another result, with the rule of the Recommendation it breaks |
 
 ## Running it
 
@@ -105,6 +106,42 @@ quietly testing something else.
 4. Run the suite. A failing case is either a wrong expectation or a bug in
    the evaluator; a bug fix goes in its own `fix(xpath):` pull request with
    a regression test, under CONTRIBUTING.md rule 4.
+
+## Comparing with libxml2
+
+`scripts/diff_xpath_libxml2.py` runs every case through libxml2 (by way of
+lxml) as well, and compares its result with jits-xslt's:
+
+```bash
+python3 -m pip install --require-hashes -r scripts/requirements-xpath-diff.txt
+cargo build -p jits-xslt-conformance
+python3 scripts/diff_xpath_libxml2.py --runner target/debug/xpath-conformance
+```
+
+The requirements file pins lxml 6.1.3, whose wheels bundle libxml2 2.14.6.
+A case where the two engines differ must be listed in
+`known_libxml2_divergences.json`, under an entry that quotes the rule of the
+Recommendation libxml2 breaks and says what libxml2 does instead. The check
+fails on a difference that is not listed, on a listed case that no longer
+differs or is no longer compared, and on another libxml2 version than the
+file's `libxml2` field. A case with a `libxml2` key is not compared, for the
+reason the key gives (the jits-xslt limits, and the order of nodes from
+different documents, which XPath 1.0 leaves open).
+
+The same script evaluates every pure XPath expression of the real-world
+corpus (`corpus/*.xsl`: no variables, no XSLT or extension functions) at the
+root and at every element of each stylesheet's input document, through
+`xpath-conformance --queries`. Every one of those results must match
+libxml2's.
+
+libxml2 is reached through lxml, which cannot set the context node, position
+and size directly, so the script evaluates each expression `E` as
+`(CONTEXT)[jits-probe:capture(E)]`, where an extension function receives
+`E`'s value with `CONTEXT`'s node as the context node, at position 1 of 1.
+lxml leaves the root node out of node-sets and returns namespace nodes
+without their element, so node-sets are compared as their other nodes'
+paths, their namespace nodes as (prefix, URI) pairs, and the number of root
+nodes (`count(E)` minus the nodes lxml returned).
 
 ## The report
 
