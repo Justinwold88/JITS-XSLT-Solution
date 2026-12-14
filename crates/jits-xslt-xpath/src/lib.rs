@@ -15,8 +15,9 @@
 //! [`Context`]: a [`jits_xslt_tree::Document`] (or a
 //! [`jits_xslt_tree::DocumentStore`] of several documents), a context node,
 //! position and size, and the namespaces, variables and functions in scope.
-//! The 13 axes and the node tests are in [`axes`]. Functions plug in through
-//! [`FunctionResolver`]; this crate has no built-in functions yet.
+//! The 13 axes and the node tests are in [`axes`]. The 27 functions of the
+//! core library (§4) are in [`CoreFunctions`], which every [`Context`] starts
+//! with; other functions plug in through [`FunctionResolver`].
 //!
 //! [`XPathLimits`] bounds the input length and the nesting depth of parsing,
 //! and [`EvalLimits`] bounds the work and memory of evaluation, so hostile
@@ -45,6 +46,7 @@ pub mod axes;
 mod context;
 mod error;
 mod eval;
+mod functions;
 pub mod lexer;
 mod parser;
 mod value;
@@ -56,6 +58,7 @@ pub use context::{
 };
 pub use error::{Span, XPathError};
 pub use eval::evaluate;
+pub use functions::CoreFunctions;
 pub use parser::{parse, parse_with_limits};
 pub use value::Value;
 

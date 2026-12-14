@@ -9,6 +9,7 @@ use std::fmt;
 use jits_xslt_tree::{DocId, Document, DocumentStore, NodeKind, NodeRef, XML_NAMESPACE_URI};
 
 use crate::error::XPathError;
+use crate::functions::CoreFunctions;
 use crate::value::{document_in, Value};
 
 /// A namespace URI and a local name: the identity of a variable or a function
@@ -239,8 +240,10 @@ pub struct EvalLimits {
     /// The most steps one call to `evaluate` may take. Evaluating an
     /// expression node or testing a predicate takes one step, each node an
     /// axis visits takes one, and building the string-value of a node takes
-    /// one for each node of its subtree. Functions can take more through
-    /// [`Context::charge`].
+    /// one for each node of its subtree. Text costs steps too: every 8 bytes
+    /// of a string-value, a string literal, a string copied from a variable
+    /// or a string a function makes take one (see [`Context::charge_text`]).
+    /// Functions can take more through [`Context::charge`].
     pub max_steps: u64,
     /// The most nodes one node-set may hold.
     pub max_node_set_size: usize,
@@ -279,8 +282,7 @@ impl Default for EvalLimits {
     }
 }
 
-/// Resolves nothing. The default namespaces, variables and functions of a
-/// [`Context`].
+/// Resolves nothing. The default namespaces and variables of a [`Context`].
 struct Nothing;
 
 impl NamespaceResolver for Nothing {
@@ -295,13 +297,10 @@ impl VariableResolver for Nothing {
     }
 }
 
-impl FunctionResolver for Nothing {
-    fn function(&self, _name: ExpandedName<'_>) -> Option<&dyn XPathFunction> {
-        None
-    }
-}
-
 static NOTHING: Nothing = Nothing;
+
+/// The default functions of a [`Context`].
+static CORE_FUNCTIONS: CoreFunctions = CoreFunctions;
 
 /// What one evaluation has used so far, shared by every context derived from
 /// the one `evaluate` was given.
@@ -374,7 +373,7 @@ pub struct Context<'a> {
 
 impl<'a> Context<'a> {
     /// A context at the root of `document`, with position and size 1, no
-    /// namespaces, variables or functions, and
+    /// namespaces or variables, the core functions ([`CoreFunctions`]), and
     /// [`EvalLimits::secure_defaults`]. `document` is the only document, as
     /// [`DocId::PRIMARY`].
     #[must_use]
@@ -417,7 +416,7 @@ impl<'a> Context<'a> {
             size: 1,
             namespaces: &NOTHING,
             variables: &NOTHING,
-            functions: &NOTHING,
+            functions: &CORE_FUNCTIONS,
             limits: EvalLimits::secure_defaults(),
             usage: None,
         }
@@ -459,7 +458,9 @@ impl<'a> Context<'a> {
         Self { variables, ..self }
     }
 
-    /// Sets the function library.
+    /// Sets the function library, in place of the core functions. A resolver
+    /// that only adds functions can pass every other name on to
+    /// [`CoreFunctions::find`].
     #[must_use]
     pub fn with_functions(self, functions: &'a dyn FunctionResolver) -> Self {
         Self { functions, ..self }
@@ -563,8 +564,24 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// Counts `bytes` of text copied or made against
+    /// [`EvalLimits::max_steps`]: one step per 8 bytes, rounded up. 8 bytes
+    /// is the size of one node in a node-set, so a step pays for about the
+    /// same memory whether it goes to nodes or to text, and the step limit
+    /// bounds both. The evaluator counts the text it copies itself; a
+    /// function that makes a new string should count it too.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathError::EvalLimitExceeded`] once the evaluation has taken more
+    /// than `max_steps` steps.
+    pub fn charge_text(&self, bytes: usize) -> Result<(), XPathError> {
+        self.charge(bytes.div_ceil(8) as u64)
+    }
+
     /// The string-value of `node` (§5), counted against `max_steps`: one step
-    /// for each node of its subtree.
+    /// for each node of its subtree, and one for every 8 bytes of the
+    /// result.
     ///
     /// # Errors
     ///
@@ -575,15 +592,19 @@ impl<'a> Context<'a> {
     /// Panics if `node` belongs to no document in the context's store.
     pub fn string_value(&self, node: NodeRef) -> Result<String, XPathError> {
         let doc = document_in(self.documents, node.doc);
-        let cost = match doc.kind(node.node) {
+        let nodes = match doc.kind(node.node) {
             NodeKind::Root | NodeKind::Element => doc.subtree_end(node.node).0 - node.node.0,
             _ => 1,
         };
-        self.charge(u64::from(cost))?;
-        Ok(doc.string_value(node.node))
+        // The nodes first, so a runaway expression stops before it copies.
+        self.charge(u64::from(nodes))?;
+        let text = doc.string_value(node.node);
+        self.charge_text(text.len())?;
+        Ok(text)
     }
 
-    /// XPath `string()` of `value`, counted against `max_steps`.
+    /// XPath `string()` of `value`, counted against `max_steps`, including
+    /// the copy of a string.
     ///
     /// # Errors
     ///
@@ -594,6 +615,10 @@ impl<'a> Context<'a> {
                 Some(&first) => self.string_value(first),
                 None => Ok(String::new()),
             },
+            Value::String(text) => {
+                self.charge_text(text.len())?;
+                Ok(text.clone())
+            }
             other => Ok(other.to_string(self.documents)),
         }
     }

@@ -13,9 +13,11 @@
 //!
 //! Work is counted against [`EvalLimits`](crate::EvalLimits): one step per
 //! expression node evaluated and per predicate tested, one per node an axis
-//! visits, and one per node scanned to build a string-value. A collection of
-//! nodes that grows past `max_node_set_size` is deduplicated, and if it is
-//! still too large the evaluation stops.
+//! visits, one per node scanned to build a string-value, and one per 8 bytes
+//! of text copied (string-values, literals, strings from variables). A
+//! collection of nodes that grows past `max_node_set_size` is deduplicated,
+//! and if it is still too large the evaluation stops; so does a function
+//! that returns a node-set that large.
 //!
 //! `eval` reaches nested expressions through the functions below, so every
 //! level of nesting puts several of their frames on the stack. As in the
@@ -77,7 +79,7 @@ fn eval(expr: &Expr, ctx: &Context<'_>) -> Evaluated<Value> {
             tail,
         } => filter(primary, predicates, tail.as_ref(), ctx),
         Expr::Variable(name) => variable(name, ctx),
-        Expr::Literal(text) => Ok(Value::String(text.clone())),
+        Expr::Literal(text) => literal(text, ctx),
         Expr::Number(n) => Ok(Value::Number(*n)),
         Expr::FunctionCall { name, args } => function_call(name, args, ctx),
     }
@@ -345,7 +347,7 @@ impl Collector {
 }
 
 /// The error for a node-set larger than `max_node_set_size`.
-fn too_many_nodes(max: usize) -> Box<XPathError> {
+pub(crate) fn too_many_nodes(max: usize) -> Box<XPathError> {
     Box::new(XPathError::EvalLimitExceeded {
         what: "nodes in one node-set",
         max: max as u64,
@@ -432,6 +434,14 @@ fn operate(op: BinaryOp, left: &Value, right: &Value, ctx: &Context<'_>) -> Eval
 
 // ----- variables and function calls (§3.1, §3.2) ----------------------------
 
+/// A string literal: a copy of its text, which costs steps like any other
+/// text, so a long literal in a predicate cannot be copied for free once per
+/// node.
+fn literal(text: &str, ctx: &Context<'_>) -> Evaluated<Value> {
+    ctx.charge_text(text.len())?;
+    Ok(Value::String(text.to_owned()))
+}
+
 /// `$name`: a copy of the variable's value.
 fn variable(name: &QName, ctx: &Context<'_>) -> Evaluated<Value> {
     let namespace = namespace_of(name, ctx)?;
@@ -445,9 +455,11 @@ fn variable(name: &QName, ctx: &Context<'_>) -> Evaluated<Value> {
                 name: name.to_string(),
             })
         })?;
-    if let Value::NodeSet(nodes) = value {
-        // Copying a large node-set is work too.
-        ctx.charge(nodes.len() as u64)?;
+    // Copying a large node-set or string is work too.
+    match value {
+        Value::NodeSet(nodes) => ctx.charge(nodes.len() as u64)?,
+        Value::String(text) => ctx.charge_text(text.len())?,
+        Value::Boolean(_) | Value::Number(_) => {}
     }
     Ok(sorted(value.clone()))
 }
@@ -463,9 +475,15 @@ fn function_call(name: &QName, args: &[Expr], ctx: &Context<'_>) -> Evaluated<Va
     call(function, values, ctx)
 }
 
-/// Calls `function` with the evaluated arguments.
+/// Calls `function` with the evaluated arguments. A node-set it returns is
+/// put in document order and held to `max_node_set_size`, like every other.
 fn call(function: &dyn XPathFunction, args: Vec<Value>, ctx: &Context<'_>) -> Evaluated<Value> {
-    Ok(sorted(function.call(ctx, args)?))
+    let value = sorted(function.call(ctx, args)?);
+    let max = ctx.limits().max_node_set_size;
+    match value {
+        Value::NodeSet(nodes) if nodes.len() > max => Err(too_many_nodes(max)),
+        value => Ok(value),
+    }
 }
 
 /// The function called `name`, if it takes `count` arguments.
