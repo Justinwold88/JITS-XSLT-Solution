@@ -4,7 +4,7 @@
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Safety: forbid(unsafe_code)](https://img.shields.io/badge/unsafe-forbidden%20in%20core-brightgreen.svg)](docs/ARCHITECTURE.md)
-[![Status: Phase 1 - Harness](https://img.shields.io/badge/phase-1%20%28Harness%20%26%20CI%29-informational.svg)](#roadmap)
+[![Status: Phase 3 - XSLT Core](https://img.shields.io/badge/phase-3%20%28XSLT%20Core%29-informational.svg)](#roadmap)
 
 ## What It Does
 
@@ -29,7 +29,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/adr/`](docs/adr/RE
 
 ## Installation
 
-> **Early Development**: Phase 1 (Harness & Workspace) is currently underway. Core XPath/XSLT evaluation is stubbed until Phases 2–3.
+> **Early Development**: Phases 1 (Harness & Workspace) and 2 (XPath 1.0) are complete, and the XPath 1.0 engine has passed Gate 2 (see the [live conformance dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)). XSLT evaluation is stubbed until Phase 3 (XSLT Core).
 
 ### From Source (Rust 1.80+)
 
@@ -46,7 +46,10 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check --target wasm32-unknown-unknown -p jits-xslt-wasm
+cargo run -p jits-xslt-conformance -- --min-pass-rate 90
 ```
+
+The last command runs the XPath 1.0 conformance suite and checks the Gate 2 threshold. The suite, its case format and the comparison with libxml2 are described in [`tests/conformance/xpath/README.md`](tests/conformance/xpath/README.md).
 
 ## Usage Examples
 
@@ -79,20 +82,20 @@ let _result = Stylesheet::compile("<xsl:stylesheet version=\"1.0\"/>", &config);
 
 - **Core Engine**: Rust (2021 edition), `#![forbid(unsafe_code)]`, arena-allocated XML tree, string interning
 - **WASM Front End**: `wasm-bindgen` targeting `wasm32-unknown-unknown`
-- **Testing & Verification**: OASIS XSLT/XPath conformance suite, differential testing against `libxslt` (`xsltproc`), `proptest`, `cargo-fuzz` / OSS-Fuzz
+- **Testing & Verification**: OASIS XSLT/XPath conformance suite, an XPath 1.0 conformance suite with a 90% CI gate, differential testing against `libxslt` (`xsltproc`) and libxml2's XPath (`lxml`), `proptest`, `cargo-fuzz` / OSS-Fuzz
 - **CI/CD & Security**: GitHub Actions, `rustfmt`, `clippy -D warnings`, `cargo-audit`, `cargo-deny`, Secret Scanning & Push Protection
 
 ## Roadmap
 
 ![Public launch at week 12, finished v1 at week 16](docs/assets/roadmap.png)
 
-| Phase | Weeks | Gate / Target |
-| :--- | :--- | :--- |
-| **1. Harness** | 1–2 | Public CI conformance pass rate & `libxslt` differential harness |
-| **2. XPath 1.0** | 3–5 | 90%+ XPath conformance tests passing |
-| **3. XSLT Core** | 6–9 | 80%+ OASIS XSLT suite passing |
-| **4. WASM & Launch** | 10–12 | 90%+ conformance, live browser demo, speed/size benchmarks vs. `libxslt` WASM |
-| **5. Library v1** | 13–16 | 95%+ conformance, PyO3 Python package, C API subset, OSS-Fuzz |
+| Phase | Weeks | Gate / Target | Status |
+| :--- | :--- | :--- | :--- |
+| **1. Harness** | 1–2 | Public CI conformance pass rate & `libxslt` differential harness | Passed |
+| **2. XPath 1.0** | 3–5 | 90%+ XPath conformance tests passing | Passed ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
+| **3. XSLT Core** | 6–9 | 80%+ OASIS XSLT suite passing | Next |
+| **4. WASM & Launch** | 10–12 | 90%+ conformance, live browser demo, speed/size benchmarks vs. `libxslt` WASM | Planned |
+| **5. Library v1** | 13–16 | 95%+ conformance, PyO3 Python package, C API subset, OSS-Fuzz | Planned |
 
 ## Contributing
 
