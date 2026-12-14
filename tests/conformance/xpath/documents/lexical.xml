@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Elements named like XPath operators, node types and axes, and names
+     with "-" and ".", for the lexical rules of §3.7. -->
+<lex
+  ><and>1</and
+  ><or>2</or
+  ><div>3</div
+  ><mod>4</mod
+  ><node>5</node
+  ><text>6</text
+  ><child>7</child
+  ><a>5</a
+  ><b>3</b
+  ><a-b>9</a-b
+  ><a.b>8</a.b
+></lex>

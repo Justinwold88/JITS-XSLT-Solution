@@ -1,0 +1,22 @@
+[package]
+name = "jits-xslt-conformance"
+description = "XPath 1.0 conformance runner for JITS-XSLT-Solution (test tooling, not published)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "xpath-conformance"
+path = "src/main.rs"
+
+[dependencies]
+jits-xslt-tree.workspace = true
+jits-xslt-xpath.workspace = true
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

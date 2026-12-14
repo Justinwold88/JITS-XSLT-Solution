@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A second document for the multi-document cases. Its `code` attribute
+     is an ID, and its `k1` is also an ID in ids.xml. -->
+<!DOCTYPE other [
+  <!ATTLIST x code ID #IMPLIED>
+]>
+<other
+  ><x code="k1" n="1">first</x
+  ><x code="o2" n="2">second</x
+></other>

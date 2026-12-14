@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Text: whitespace, CDATA sections next to text, character and entity
+     references, a no-break space and a character outside the Basic
+     Multilingual Plane (U+1D11E, four bytes in UTF-8). -->
+<texts
+  ><t id="ws">  lots   of	space
+ here  </t
+  ><t id="cdata">a<![CDATA[<b>]]>c</t
+  ><t id="refs">&lt;&#65;&#x42;&amp;&gt;</t
+  ><t id="nbsp">x&#xA0;y</t
+  ><t id="astral">a&#x1D11E;b</t
+  ><t id="mixed">one<i>two</i>three<!-- c -->four</t
+  ><t id="blank">   </t
+  ><t id="empty"></t
+  ><t id="selfclose"
+/></texts>

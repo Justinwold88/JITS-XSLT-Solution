@@ -43,6 +43,42 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets
 
+  xpath-conformance:
+    name: XPath 1.0 Conformance (90% gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the XPath 1.0 suite (fails below 90% overall or in any section)
+        shell: bash
+        run: |
+          mkdir -p target/conformance
+          cargo run -p jits-xslt-conformance -- \
+            --min-pass-rate 90 \
+            --out target/conformance/xpath-conformance.json \
+            --results target/conformance/xpath-results.json \
+            | tee target/conformance/xpath-summary.txt
+      - name: Show the summary on the run page
+        if: always()
+        shell: bash
+        run: |
+          if [ -f target/conformance/xpath-summary.txt ]; then
+            {
+              echo '### XPath 1.0 conformance'
+              echo '```text'
+              cat target/conformance/xpath-summary.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep the JSON report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xpath-conformance
+          path: target/conformance/
+          if-no-files-found: ignore
+
   wasm:
     name: Build (wasm32)
     runs-on: ubuntu-latest

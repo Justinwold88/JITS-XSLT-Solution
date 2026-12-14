@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Every axis and node test runs against this document. Line breaks sit
+     inside tags, so there are no whitespace-only text nodes between the
+     elements and every node in the expected node-sets is visible below. -->
+<?prolog-pi data?>
+<doc id="d"
+  ><chapter id="c1" n="1"
+    ><title>Intro</title
+    ><para id="p1" n="1">Alpha <em>beta</em> gamma</para
+    ><para id="p2" n="2">Delta</para
+    ><!-- note one --><?render fast?></chapter
+  ><chapter id="c2" n="2"
+    ><title>Body</title
+    ><section id="s1"
+      ><para id="p3" n="3">Epsilon</para
+      ><para id="p4" n="4"><em>Zeta</em></para
+    ></section
+    ><para id="p5" n="5">Eta</para
+  ></chapter
+  ><appendix id="a1"
+    ><para id="p6" n="6">Theta</para
+  ></appendix
+></doc>
+<!-- epilog -->
