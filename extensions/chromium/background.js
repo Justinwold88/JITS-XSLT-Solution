@@ -1,4 +1,5 @@
 import initWasm, {
+  WasmXsltProcessor,
   transform,
   transform_with_limits,
   version
@@ -122,6 +123,44 @@ async function updateBadge(tabId, url) {
   await chrome.action.setBadgeBackgroundColor({ tabId, color });
 }
 
+function runWasmTransform(message, state) {
+  const preloadedEntries =
+    message.resources && typeof message.resources === "object"
+      ? Object.entries(message.resources).filter(
+          ([k, v]) => typeof k === "string" && typeof v === "string"
+        )
+      : [];
+
+  if (
+    typeof WasmXsltProcessor === "function" &&
+    (preloadedEntries.length > 0 || typeof message.baseUri === "string")
+  ) {
+    const processor = new WasmXsltProcessor();
+    try {
+      processor.set_max_output_bytes(state.maxOutputBytes);
+      if (typeof message.baseUri === "string" && message.baseUri.length > 0) {
+        processor.set_base_uri(message.baseUri);
+      }
+      if (preloadedEntries.length > 0) {
+        processor.set_allow_external_resources(true);
+        for (const [uri, content] of preloadedEntries) {
+          processor.set_resource(uri, content);
+        }
+      }
+      processor.import_stylesheet(message.xsl);
+      return processor.transform_to_string(message.xml);
+    } finally {
+      if (typeof processor.free === "function") {
+        processor.free();
+      }
+    }
+  }
+
+  return typeof transform_with_limits === "function"
+    ? transform_with_limits(message.xsl, message.xml, state.maxOutputBytes)
+    : transform(message.xsl, message.xml);
+}
+
 async function handleTransform(message) {
   const origin = message.origin || null;
   const state = await getEffectiveState(origin);
@@ -136,10 +175,7 @@ async function handleTransform(message) {
   try {
     await ensureWasmReady();
     const started = performance.now();
-    const output =
-      typeof transform_with_limits === "function"
-        ? transform_with_limits(message.xsl, message.xml, state.maxOutputBytes)
-        : transform(message.xsl, message.xml);
+    const output = runWasmTransform(message, state);
     const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
     return {
       ok: true,
