@@ -4,14 +4,15 @@
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Safety: forbid(unsafe_code)](https://img.shields.io/badge/unsafe-forbidden%20in%20core-brightgreen.svg)](docs/ARCHITECTURE.md)
-[![Gate 3: 82.92% W3C XSLT 1.0](https://img.shields.io/badge/W3C%20XSLT%201.0-82.92%25%20%28Gate%203%20Passed%29-brightgreen.svg)](https://justinwold88.github.io/JITS-XSLT-Solution/)
+[![W3C XSLT 1.0: 83.22%](https://img.shields.io/badge/W3C%20XSLT%201.0-83.22%25%20%28Gate%204%20Complete%29-brightgreen.svg)](https://justinwold88.github.io/JITS-XSLT-Solution/)
+[![Live Playground](https://img.shields.io/badge/WASM-Live%20Playground-blue.svg)](https://justinwold88.github.io/JITS-XSLT-Solution/playground.html)
 [![Wiki](https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet.svg)](https://github.com/Justinwold88/JITS-XSLT-Solution/wiki)
 
 ## What It Does
 
 `JITS-XSLT-Solution` provides one safe Rust core (`jits-xslt-tree`, `jits-xslt-xpath`, `jits-xslt-core`) exposed through thin front ends:
 
-- **WASM browser engine & MV3 extension (`jits-xslt-wasm`, `extensions/chromium/`)**: pure-Rust WebAssembly XSLT processor and Manifest V3 Chrome/Edge toggle extension (verified live in Microsoft Edge) for rendering `<?xml-stylesheet?>` pages without C code.
+- **WASM browser engine, npm polyfill, MV3 extension & live playground (`jits-xslt-wasm`, `packages/jits-xslt-polyfill/`, `extensions/chromium/`)**: **222.5 KiB gzip-9** (`514.1 KiB` raw) pure-Rust WebAssembly XSLT 1.0 processor with drop-in `XSLTProcessor` polyfill, recursive same-origin async preloading, store-packaged Chrome/Edge MV3 extension (`230.0 KiB` ZIP), and a [live browser playground](https://justinwold88.github.io/JITS-XSLT-Solution/playground.html).
 - **CLI (`jits-xslt`)**: `xsltproc`-style command-line tool (`--stringparam`, `-o`, `--allow-external-resources`, `--max-output-bytes`) for scripts, publishing pipelines, and CI.
 - **Python binding** *(Phase 5 / v1)*: PyO3 package for Python and `lxml` migration paths.
 - **C API** *(Phase 5 / v1)*: subset of `libxslt`'s most-used calls for drop-in C/distro adoption.
@@ -28,11 +29,13 @@ Browsers have begun removing built-in XSLT support due to memory-safety risks in
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/adr/`](docs/adr/README.md), and the [project Wiki](https://github.com/Justinwold88/JITS-XSLT-Solution/wiki) for the full system design, data flow, XPath 1.0 & XSLT 1.0 engine notes, and Architecture Decision Records (ADR-0001 through ADR-0010).
 
-## Current Status (Gate 3 Passed)
+## Current Status (Gates 1–4 Complete)
 
-> **Gates 1, 2, and 3 are complete** on `main` (see the [live conformance dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)):
-> - **W3C XSLT 1.0 Conformance**: **1,680 / 2,026 (`82.92%`)** applicable tests passing (clears the ≥ 80% Gate 3 threshold by +59 tests).
-> - **`libxslt` Differential Parity**: **19 / 20 (`95.0%`)** canonical parity in CI (`20 / 20` exit 0; the single CI diff is Ubuntu `xsltproc` emitting HTML5 `<meta charset="UTF-8">` vs. XSLT 1.0 §16.2 `<meta http-equiv="Content-Type">`).
+> **Gates 1, 2, 3, and 4 are complete** on `main` (try the [live WASM playground](https://justinwold88.github.io/JITS-XSLT-Solution/playground.html) or view the [live conformance dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)):
+> - **W3C XSLT 1.0 Conformance**: **1,686 / 2,026 (`83.22%`)** applicable tests passing.
+> - **`libxslt` Differential Parity**: **20 / 20 (`100.0%`)** canonical parity (`3` exact, `17` canonical).
+> - **Native Speed vs. `xsltproc`**: **2.2× faster** (`28.56 ms` vs. `62.93 ms` total median across 20 corpus pairs via `scripts/benchmark.py`).
+> - **WASM Footprint**: **514.1 KiB raw** (`526,482` B) / **222.5 KiB gzip-9** (`227,789` B) under `[profile.wasm-release]` + `wasm-opt -Oz`.
 > - **XPath 1.0 Conformance**: **437 / 437 (`100.0%`)** with **988 / 988** `libxml2` corpus parity.
 > - **Memory Safety & Fuzzing**: `0` `unsafe` blocks across core crates; 4 nightly `cargo-fuzz` targets (`parse_xml`, `parse_xpath`, `eval_xpath`, `transform_xslt`) with zero crashes across 1M+ runs each.
 
@@ -114,7 +117,7 @@ assert_eq!(value.to_string(&doc), "two");
 
 Then load `extensions/chromium/` as an unpacked extension in `chrome://extensions` or `edge://extensions` to render `<?xml-stylesheet?>` XML/RSS documents with the pure-Rust WASM engine. See [`extensions/chromium/README.md`](extensions/chromium/README.md) for details.
 
-### Drop-In Browser Polyfill *(Phase 4 — Next)*
+### Drop-In Browser Polyfill (`packages/jits-xslt-polyfill/`)
 
 ```html
 <script type="module" src="https://unpkg.com/jits-xslt-solution/polyfill.js"></script>
@@ -135,9 +138,9 @@ Then load `extensions/chromium/` as an unpacked extension in `chrome://extension
 | :--- | :--- | :--- | :--- |
 | **1. Harness** | 1–2 | Public CI conformance pass rate & `libxslt` differential harness | **Passed** |
 | **2. XPath 1.0** | 3–5 | 90%+ XPath conformance tests passing | **Passed** — `437 / 437` (`100%`) ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
-| **3. XSLT Core** | 6–9 | 80%+ W3C XSLT 1.0 suite passing & `libxslt` parity | **Passed** — `1,680 / 2,026` (`82.92%`), `19 / 20` (`95.0%`) `libxslt` parity ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
-| **4. WASM & Launch** | 10–12 | Drop-in `XSLTProcessor` npm polyfill, Chrome/Edge store launch, speed/size benchmarks vs. `libxslt` WASM | **Next** |
-| **5. Library v1** | 13–16 | 95%+ conformance, PyO3 Python package, C API subset, OSS-Fuzz | Planned |
+| **3. XSLT Core** | 6–9 | 80%+ W3C XSLT 1.0 suite passing & `libxslt` parity | **Passed** — `1,686 / 2,026` (`83.22%`), `20 / 20` (`100%`) `libxslt` parity ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
+| **4. WASM & Launch** | 10–12 | Drop-in `XSLTProcessor` npm polyfill, Chrome/Edge MV3 store bundle, live WASM playground, `libxslt` speed/size benchmarks | **Passed** — `222.5 KiB` gzip-9 WASM, `2.2×` faster than `xsltproc` ([playground](https://justinwold88.github.io/JITS-XSLT-Solution/playground.html)) |
+| **5. Library v1** | 13–16 | 90%–95%+ conformance, PyO3 Python package, `libxslt`-subset C API, OSS-Fuzz | **Next** |
 
 ## Contributing
 
