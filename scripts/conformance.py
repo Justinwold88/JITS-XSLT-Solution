@@ -40,6 +40,8 @@ _POST10_SYNTAX_RES = [
     ("XSLT 2.0 sequence type (as=)", re.compile(r"<xsl:(?:variable|param|template|function|with-param)\b[^>]*\bas\s*=")),
     ("XSLT 2.0 mode (#all/#default)", re.compile(r"\bmode\s*=\s*['\"]#")),
     ("XPath 2.0 wildcard (*:name)", re.compile(r"\*:[A-Za-z_]")),
+    ("XSLT 2.0 instruction (xsl:namespace)", re.compile(r"<xsl:namespace\b")),
+    ("XPath 2.0 instance of operator", re.compile(r"\binstance\s+of\b")),
 ]
 
 def _stylesheet_version_skip(xsl_path: Path, ts_name: str) -> str | None:
