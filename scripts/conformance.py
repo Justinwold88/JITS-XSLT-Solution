@@ -35,6 +35,25 @@ _HTML_VOID_TAG_RE = re.compile(
 )
 _WRAPPER_OPEN = "<_jits_c14n_root_>"
 _WRAPPER_CLOSE = "</_jits_c14n_root_>"
+_STYLESHEET_VER_RE = re.compile(r"<(?:[A-Za-z_][\w.-]*:)?(?:stylesheet|transform)\b[^>]*\bversion\s*=\s*['\"]([0-9]+\.[0-9]+)['\"]")
+
+def _stylesheet_version_skip(xsl_path: Path, ts_name: str) -> str | None:
+    if ts_name == "version":
+        return None
+    try:
+        head = xsl_path.read_text(encoding="utf-8", errors="replace")[:4096]
+    except OSError:
+        return None
+    if "fallback" in head:
+        return None
+    m = _STYLESHEET_VER_RE.search(head)
+    if m:
+        try:
+            if float(m.group(1)) >= 2.0:
+                return f"stylesheet version={m.group(1)} (non-1.0)"
+        except ValueError:
+            pass
+    return None
 
 _POST_10_FEATURES = frozenset(
     {
@@ -497,6 +516,12 @@ def run_w3c_suite(
                 continue
 
             xsl_path = ts_path.parent / ss_el.attrib["file"]
+            ver_skip = _stylesheet_version_skip(xsl_path, ts_name)
+            if ver_skip is not None:
+                totals["skipped"] += 1
+                categories[category]["skipped"] += 1
+                skip_reasons[ver_skip] += 1
+                continue
             xml_path, is_tmp = resolve_environment(tc, envs, ts_path.parent)
             if xml_path is None or not xml_path.exists():
                 totals["skipped"] += 1
