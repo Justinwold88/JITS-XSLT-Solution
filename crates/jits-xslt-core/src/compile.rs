@@ -916,9 +916,18 @@ fn compile_children(
     forwards_compatible: bool,
 ) -> Result<Vec<TemplateNode>, XsltError> {
     let mut nodes = Vec::new();
+    let preserve_whitespace = stylesheet_preserves_whitespace(document, parent);
     for child in document.children(parent) {
         match document.kind(child) {
-            NodeKind::Text => nodes.push(TemplateNode::Text(document.value(child).to_owned())),
+            NodeKind::Text => {
+                let text = document.value(child);
+                let whitespace_only = text
+                    .chars()
+                    .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'));
+                if !whitespace_only || preserve_whitespace {
+                    nodes.push(TemplateNode::Text(text.to_owned()));
+                }
+            }
             NodeKind::Element => nodes.push(compile_element(document, child, forwards_compatible)?),
             NodeKind::Comment
             | NodeKind::ProcessingInstruction
@@ -928,6 +937,29 @@ fn compile_children(
         }
     }
     Ok(nodes)
+}
+
+fn stylesheet_preserves_whitespace(document: &Document, parent: NodeId) -> bool {
+    if is_xsl(document, parent, "text") {
+        return true;
+    }
+
+    let mut current = Some(parent);
+    while let Some(element) = current {
+        let xml_space = document.attributes(element).find(|&attribute| {
+            document.namespace_uri(attribute) == Some(XML_NAMESPACE_URI)
+                && document.local_name(attribute) == "space"
+        });
+        if let Some(attribute) = xml_space {
+            match document.value(attribute) {
+                "preserve" => return true,
+                "default" => return false,
+                _ => {}
+            }
+        }
+        current = document.parent(element);
+    }
+    false
 }
 
 fn compile_element(
@@ -1412,7 +1444,7 @@ fn stylesheet_root(document: &Document, root: NodeId) -> Result<RootInfo, XsltEr
 
 fn version_is_forward_compatible(version: &str) -> bool {
     match version.trim().parse::<f64>() {
-        Ok(number) => number > 1.0,
+        Ok(number) => number != 1.0,
         Err(_) => true,
     }
 }
