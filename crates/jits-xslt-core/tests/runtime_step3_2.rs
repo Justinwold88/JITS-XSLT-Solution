@@ -269,3 +269,152 @@ fn enforces_recursion_depth_and_output_byte_limits() {
         "output exceeding max_output_bytes must fail with a bounded output error"
     );
 }
+
+#[test]
+#[ignore = "Step 3.2 runtime pending"]
+fn current_function_tracks_outer_node_inside_xpath_predicates() {
+    let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:output method='text'/>\
+        <xsl:template match='/doc'>\
+            <xsl:for-each select='refs/ref'>\
+                <xsl:value-of select='/doc/items/item[@id = current()/@target]'/>;\
+            </xsl:for-each>\
+        </xsl:template>\
+    </xsl:stylesheet>";
+    let xml = "<doc>\
+        <items><item id='a'>Alpha</item><item id='b'>Beta</item></items>\
+        <refs><ref target='b'/><ref target='a'/></refs>\
+    </doc>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(sheet.transform(xml).unwrap(), "Beta;Alpha;");
+}
+
+#[test]
+#[ignore = "Step 3.2 runtime pending"]
+fn lazy_global_variables_resolve_out_of_order_and_reject_cycles() {
+    let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:output method='text'/>\
+        <xsl:variable name='a' select='concat($b, \"!\")'/>\
+        <xsl:variable name='b' select=\"'ok'\"/>\
+        <xsl:template match='/'><xsl:value-of select='$a'/></xsl:template>\
+    </xsl:stylesheet>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(sheet.transform("<root/>").unwrap(), "ok!");
+
+    let cyclic_xsl =
+        "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:variable name='a' select='$b'/>\
+        <xsl:variable name='b' select='$a'/>\
+        <xsl:template match='/'><xsl:value-of select='$a'/></xsl:template>\
+    </xsl:stylesheet>";
+    let cyclic = Stylesheet::compile(cyclic_xsl, &EngineConfig::secure_defaults()).unwrap();
+    let err = cyclic.transform("<root/>").unwrap_err();
+    assert!(
+        !matches!(err, XsltError::NotImplemented),
+        "circular global variable dependency must fail with a runtime error"
+    );
+}
+
+#[test]
+#[ignore = "Step 3.2 runtime pending"]
+fn local_variable_shadows_global_and_restores_scope() {
+    let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:output method='text'/>\
+        <xsl:variable name='v' select=\"'global'\"/>\
+        <xsl:template match='/'>\
+            <xsl:value-of select='$v'/>|\
+            <xsl:if test='true()'>\
+                <xsl:variable name='v' select=\"'local'\"/>\
+                <xsl:value-of select='$v'/>\
+            </xsl:if>|\
+            <xsl:value-of select='$v'/>\
+        </xsl:template>\
+    </xsl:stylesheet>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(sheet.transform("<root/>").unwrap(), "global|local|global");
+}
+
+#[test]
+#[ignore = "Step 3.2 runtime pending"]
+fn rtf_variable_supports_copy_of_and_string_conversion_and_attribute_last_wins() {
+    let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:output method='xml' omit-xml-declaration='yes'/>\
+        <xsl:template match='/'>\
+            <xsl:variable name='frag'><span>hi</span></xsl:variable>\
+            <out>\
+                <xsl:attribute name='k'>first</xsl:attribute>\
+                <xsl:attribute name='k'>second</xsl:attribute>\
+                <xsl:copy-of select='$frag'/>\
+                <text><xsl:value-of select='string($frag)'/></text>\
+            </out>\
+        </xsl:template>\
+    </xsl:stylesheet>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(
+        sheet.transform("<root/>").unwrap(),
+        "<out k=\"second\"><span>hi</span><text>hi</text></out>"
+    );
+}
+
+#[test]
+#[ignore = "Step 3.2 runtime pending"]
+fn disable_output_escaping_honors_element_text_only_and_html_auto_detects() {
+    let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:template match='/'>\
+            <html><body>\
+                <p><xsl:text disable-output-escaping='yes'>&lt;b&gt;raw&lt;/b&gt;</xsl:text></p>\
+            </body></html>\
+        </xsl:template>\
+    </xsl:stylesheet>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    let out = sheet.transform("<root/>").unwrap();
+    assert!(
+        out.contains("<b>raw</b>"),
+        "DOE text in element content must not be re-escaped: {out}"
+    );
+    assert!(
+        !out.starts_with("<?xml"),
+        "omitted xsl:output with <html> root must auto-detect HTML: {out}"
+    );
+}
+
+#[test]
+#[ignore = "Step 3.2 runtime pending"]
+fn forward_compatible_deferred_errors_and_fallbacks_behave_per_section_2_5() {
+    let xsl = "<xsl:stylesheet version='1.1' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:output method='text'/>\
+        <xsl:template match='/'>\
+            <xsl:if test='false()'><xsl:value-of select='['/></xsl:if>\
+            <xsl:future><xsl:fallback>A</xsl:fallback><xsl:fallback>B</xsl:fallback></xsl:future>\
+        </xsl:template>\
+    </xsl:stylesheet>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(sheet.transform("<root/>").unwrap(), "AB");
+
+    let no_fallback =
+        "<xsl:stylesheet version='1.1' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:template match='/'><xsl:future/></xsl:template>\
+    </xsl:stylesheet>";
+    let no_fb_sheet = Stylesheet::compile(no_fallback, &EngineConfig::secure_defaults()).unwrap();
+    let err = no_fb_sheet.transform("<root/>").unwrap_err();
+    assert!(
+        !matches!(err, XsltError::NotImplemented),
+        "unknown instruction without xsl:fallback must fail at runtime"
+    );
+}
+
+#[test]
+#[ignore = "Step 3.2 runtime pending"]
+fn xsl_message_terminate_yes_aborts_transformation() {
+    let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:template match='/'>\
+            <xsl:message terminate='yes'>stop here</xsl:message>\
+        </xsl:template>\
+    </xsl:stylesheet>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    let err = sheet.transform("<root/>").unwrap_err();
+    assert!(
+        !matches!(err, XsltError::NotImplemented),
+        "xsl:message terminate='yes' must return a termination error"
+    );
+}
