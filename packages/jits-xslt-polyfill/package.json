@@ -1,0 +1,57 @@
+{
+  "name": "jits-xslt-solution",
+  "version": "0.1.0",
+  "description": "Memory-safe, zero-C XSLT 1.0 + XPath 1.0 WebAssembly XSLTProcessor polyfill and async resource preloader.",
+  "type": "module",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    },
+    "./polyfill": {
+      "types": "./src/index.d.ts",
+      "import": "./src/polyfill.js"
+    },
+    "./polyfill.js": {
+      "types": "./src/index.d.ts",
+      "import": "./src/polyfill.js"
+    },
+    "./preloader": {
+      "types": "./src/index.d.ts",
+      "import": "./src/preloader.js"
+    }
+  },
+  "files": [
+    "src/",
+    "wasm/",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "bash ../../scripts/build_npm_wasm.sh",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "xslt",
+    "xslt1",
+    "xpath",
+    "xsltprocessor",
+    "polyfill",
+    "wasm",
+    "rust",
+    "xml"
+  ],
+  "author": "Justin Wold <justin@justintimesoftware.solutions>",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Justinwold88/JITS-XSLT-Solution.git",
+    "directory": "packages/jits-xslt-polyfill"
+  },
+  "homepage": "https://justinwold88.github.io/JITS-XSLT-Solution/",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
