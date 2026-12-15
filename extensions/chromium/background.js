@@ -1,3 +1,9 @@
+import initWasm, {
+  transform,
+  transform_with_limits,
+  version
+} from "./wasm/jits_xslt_wasm.js";
+
 const DEFAULT_SETTINGS = {
   enabled: true,
   allowExternalResources: false,
@@ -6,30 +12,32 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 
-let wasmModulePromise = null;
+let wasmReadyPromise = null;
 
-async function loadWasmEngine() {
-  if (!wasmModulePromise) {
-    wasmModulePromise = (async () => {
-      const jsUrl = chrome.runtime.getURL("wasm/jits_xslt_wasm.js");
+async function ensureWasmReady() {
+  if (!wasmReadyPromise) {
+    wasmReadyPromise = (async () => {
       const wasmUrl = chrome.runtime.getURL("wasm/jits_xslt_wasm_bg.wasm");
-      const mod = await import(jsUrl);
-      await mod.default(wasmUrl);
-      return mod;
+      const response = await fetch(wasmUrl);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch WASM binary (${response.status})`);
+      }
+      const bytes = await response.arrayBuffer();
+      await initWasm(bytes);
     })().catch((err) => {
-      wasmModulePromise = null;
+      wasmReadyPromise = null;
       throw err;
     });
   }
-  return wasmModulePromise;
+  return wasmReadyPromise;
 }
 
 async function getEngineInfo() {
   try {
-    const mod = await loadWasmEngine();
+    await ensureWasmReady();
     return {
       loaded: true,
-      version: mod.version(),
+      version: version(),
       reason: null
     };
   } catch (err) {
@@ -126,21 +134,17 @@ async function handleTransform(message) {
   }
 
   try {
-    const mod = await loadWasmEngine();
+    await ensureWasmReady();
     const started = performance.now();
     const output =
-      typeof mod.transform_with_limits === "function"
-        ? mod.transform_with_limits(
-            message.xsl,
-            message.xml,
-            state.maxOutputBytes
-          )
-        : mod.transform(message.xsl, message.xml);
+      typeof transform_with_limits === "function"
+        ? transform_with_limits(message.xsl, message.xml, state.maxOutputBytes)
+        : transform(message.xsl, message.xml);
     const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
     return {
       ok: true,
       output,
-      version: mod.version(),
+      version: version(),
       elapsedMs
     };
   } catch (err) {
