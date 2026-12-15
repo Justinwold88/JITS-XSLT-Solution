@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>JITS XSLT Toggle</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="panel">
+      <header class="header">
+        <div>
+          <h1>JITS XSLT</h1>
+          <p class="subtitle">Pure-Rust WASM XSLT 1.0</p>
+        </div>
+        <span id="status-pill" class="pill pill-on">ON</span>
+      </header>
+
+      <section class="card">
+        <label class="toggle-row" for="global-toggle">
+          <span>
+            <strong>Global XSLT Engine</strong>
+            <small>Enable for XML + XSL pages</small>
+          </span>
+          <input id="global-toggle" type="checkbox" />
+        </label>
+
+        <label class="toggle-row" for="site-toggle" id="site-row">
+          <span>
+            <strong>This Site</strong>
+            <small id="site-origin">No active HTTP(S) origin</small>
+          </span>
+          <input id="site-toggle" type="checkbox" />
+        </label>
+      </section>
+
+      <section class="meta">
+        <div class="meta-row">
+          <span>Engine</span>
+          <code>jits-xslt-wasm (shell)</code>
+        </div>
+        <div class="meta-row">
+          <span>External resources</span>
+          <code id="external-policy">Disabled (secure default)</code>
+        </div>
+        <div id="managed-banner" class="managed-banner hidden">
+          Enterprise policy active via <code>chrome.storage.managed</code>
+        </div>
+      </section>
+    </main>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>
