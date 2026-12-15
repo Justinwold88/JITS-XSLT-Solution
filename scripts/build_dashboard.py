@@ -157,7 +157,7 @@ def render_html(
             f"&middot; {diff_exact} exact, {diff_canon} canonical)"
         )
     else:
-        diff_label = f"libxslt Differential Parity ({diff_matched} / {diff_total} corpus cases)" 
+        diff_label = f"libxslt Differential Parity ({diff_matched} / {diff_total} corpus cases)"
     generated_at = html.escape(str(conformance.get("generated_at", "")))
     suite_name = html.escape(str(conformance.get("suite", "XSLT 1.0 Conformance Suite")))
     sha_short = html.escape(commit_sha[:8] if commit_sha else "local")
@@ -214,7 +214,7 @@ def render_html(
 <body>
   <main>
     <h1>JITS-XSLT-Solution Conformance Dashboard</h1>
-    <p class="sub">Memory-safe, zero-C XSLT 1.0 &amp; XPath 1.0 engine in Rust &middot; Commit <code>{sha_short}</code> &middot; Updated {generated_at}</p>
+    <p class="sub">Memory-safe, zero-C XSLT 1.0 &amp; XPath 1.0 engine in Rust &middot; Commit <code>{sha_short}</code> &middot; Updated {generated_at} &middot; <a href="playground.html"><strong>Live WASM Playground &rarr;</strong></a></p>
 
     <section class="grid">
       <div class="card">
@@ -248,7 +248,7 @@ def render_html(
 {xpath_section}
 
     <footer>
-      <p>Generated automatically by GitHub Actions on <a href="https://github.com/Justinwold88/JITS-XSLT-Solution">Justinwold88/JITS-XSLT-Solution</a>. Raw reports: <a href="conformance.json">conformance.json</a> &middot; <a href="differential.json">differential.json</a>{xpath_links}.</p>
+      <p>Generated automatically by GitHub Actions on <a href="https://github.com/Justinwold88/JITS-XSLT-Solution">Justinwold88/JITS-XSLT-Solution</a>. Raw reports: <a href="conformance.json">conformance.json</a> &middot; <a href="differential.json">differential.json</a>{xpath_links} &middot; <a href="playground.html">Live WASM Playground</a>.</p>
     </footer>
   </main>
 </body>

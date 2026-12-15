@@ -29,3 +29,12 @@ jits-xslt-xpath = { path = "crates/jits-xslt-xpath", version = "0.1.0" }
 jits-xslt-core = { path = "crates/jits-xslt-core", version = "0.1.0" }
 wasm-bindgen = "0.2"
 xml = "1.4"
+
+# Size-optimized profile for WebAssembly targets; keeps native `release` at full speed.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
