@@ -13,3 +13,4 @@ This directory tracks major technical decisions for **JITS-XSLT-Solution**.
 | [ADR-0007](0007-xslt-compiled-ir-and-patterns.md) | Compiled XSLT 1.0 Stylesheet IR and Bottom-Up Pattern Matching | Accepted |
 | [ADR-0008](0008-xslt-runtime-result-tree-and-dispatch.md) | XSLT 1.0 Runtime Execution, Result Tree Construction, and Serialization | Accepted |
 | [ADR-0009](0009-step-3-3-sorting-keys-numbering-formatting-whitespace-and-attribute-sets.md) | Step 3.3: Sorting, Keys, Numbering, Decimal Formatting, Source Whitespace, and Attribute Sets | Accepted |
+| [ADR-0010](0010-step-3-4-document-functions-namespace-alias-html-meta-cli-and-gate-3.md) | Step 3.4: `document()`, `generate-id()`, `unparsed-entity-uri()`, `xsl:namespace-alias`, HTML §16.2 `<meta>`, CLI/Fuzz Polish, and Gate 3 | Accepted |
