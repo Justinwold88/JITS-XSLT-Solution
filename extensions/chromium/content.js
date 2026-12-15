@@ -7,6 +7,12 @@
     return;
   }
 
+  const INCLUDE_IMPORT_RE =
+    /<(?:[A-Za-z_][\w.-]*:)?(?:include|import)\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  const DOCUMENT_CALL_RE = /\bdocument\s*\(\s*(?:"([^"]*)"|'([^']*)')/g;
+  const MAX_PRELOAD_RESOURCES = 32;
+  const MAX_PRELOAD_DEPTH = 8;
+
   function findStylesheetHrefInNodes(nodes) {
     if (!nodes) return null;
     for (const node of nodes) {
@@ -34,6 +40,87 @@
       }
     }
     return null;
+  }
+
+  function discoverResourceUrls(sourceText, baseUrl) {
+    const discovered = new Set();
+    for (const regex of [INCLUDE_IMPORT_RE, DOCUMENT_CALL_RE]) {
+      regex.lastIndex = 0;
+      let match;
+      while ((match = regex.exec(sourceText)) !== null) {
+        const rawHref = (match[1] ?? match[2] ?? "").trim();
+        if (!rawHref || rawHref.startsWith("#")) {
+          continue;
+        }
+        try {
+          const resolved = new URL(rawHref, baseUrl);
+          if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+            discovered.add(resolved.href);
+          }
+        } catch {
+          // Ignore malformed relative references; the core compiler reports them if used.
+        }
+      }
+    }
+    return Array.from(discovered);
+  }
+
+  async function preloadNestedResources(rootXsl, baseUrl, allowCrossOrigin) {
+    const pageOrigin = window.location.origin;
+    const resources = {};
+    const visited = new Set([baseUrl]);
+
+    let frontier = discoverResourceUrls(rootXsl, baseUrl);
+    let depth = 0;
+
+    while (frontier.length > 0 && depth < MAX_PRELOAD_DEPTH) {
+      const batch = [];
+      for (const url of frontier) {
+        if (visited.has(url)) {
+          continue;
+        }
+        const sameOrigin = new URL(url).origin === pageOrigin;
+        if (!sameOrigin && !allowCrossOrigin) {
+          continue;
+        }
+        if (visited.size > MAX_PRELOAD_RESOURCES) {
+          break;
+        }
+        visited.add(url);
+        batch.push({ url, sameOrigin });
+      }
+
+      if (batch.length === 0) {
+        break;
+      }
+
+      const fetched = await Promise.all(
+        batch.map(async ({ url, sameOrigin }) => {
+          const resp = await fetch(url, {
+            credentials: sameOrigin ? "same-origin" : "omit"
+          });
+          if (!resp.ok) {
+            return null;
+          }
+          return { url, text: await resp.text() };
+        })
+      );
+
+      const nextFrontier = [];
+      for (const item of fetched) {
+        if (!item) continue;
+        resources[item.url] = item.text;
+        for (const childUrl of discoverResourceUrls(item.text, item.url)) {
+          if (!visited.has(childUrl)) {
+            nextFrontier.push(childUrl);
+          }
+        }
+      }
+      frontier = nextFrontier;
+      depth += 1;
+    }
+
+    return resources;
   }
 
   function looksLikeXml(output) {
@@ -121,9 +208,17 @@
       }
 
       const xsl = await xslResp.text();
+      const resources = await preloadNestedResources(
+        xsl,
+        resolvedUrl.href,
+        Boolean(state.allowExternalResources)
+      );
+
       const result = await chrome.runtime.sendMessage({
         type: "JITS_TRANSFORM",
         origin: window.location.origin,
+        baseUri: resolvedUrl.href,
+        resources,
         xml,
         xsl
       });
@@ -141,6 +236,7 @@
       window.__JITS_XSLT_RESULT__ = {
         status: rendered ? "rendered" : "error",
         stylesheetHref: resolvedUrl.href,
+        preloadedCount: Object.keys(resources).length,
         engineVersion: result.version,
         elapsedMs: result.elapsedMs
       };

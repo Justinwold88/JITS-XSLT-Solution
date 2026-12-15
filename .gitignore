@@ -11,6 +11,7 @@
 # Downloaded conformance suites & generated reports
 /conformance-suite/
 /dashboard/dist/
+/dist/
 *.profraw
 
 # Python / Node / WASM build artifacts
