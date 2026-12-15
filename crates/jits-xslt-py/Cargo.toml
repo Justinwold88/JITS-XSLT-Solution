@@ -1,0 +1,20 @@
+[package]
+name = "jits-xslt-py"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Justinwold88/JITS-XSLT-Solution"
+authors = ["Justin Wold <justin@justintimesoftware.solutions>"]
+description = "Python bindings (PyO3) for the pure-Rust JITS-XSLT-Solution XSLT 1.0 + XPath 1.0 engine"
+publish = false
+
+[lib]
+name = "jits_xslt"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jits-xslt-core = { path = "../jits-xslt-core" }
+jits-xslt-tree = { path = "../jits-xslt-tree" }
+jits-xslt-xpath = { path = "../jits-xslt-xpath" }
+pyo3 = { version = "0.22", features = ["extension-module"] }
