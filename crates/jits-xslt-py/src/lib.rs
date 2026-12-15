@@ -4,6 +4,8 @@
 //! secure defaults (external resource loading disabled, bounded recursion and
 //! output limits) and GIL release during compilation and transformation.
 
+#![allow(clippy::useless_conversion)]
+
 use std::collections::HashMap;
 
 use jits_xslt_core::{
