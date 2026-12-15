@@ -40,7 +40,7 @@ jobs:
       - name: Build size-optimized WASM bundle for live playground
         run: |
           WB_VER="$(python3 -c "import re; m=re.search(r'name = \"wasm-bindgen\"\nversion = \"([^\"]+)\"', open('Cargo.lock').read()); print(m.group(1))")"
-          curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" \
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" \
             | tar -xz -C /tmp
           export PATH="/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl:${PATH}"
           cargo build -p jits-xslt-wasm --target wasm32-unknown-unknown --profile wasm-release
@@ -49,8 +49,11 @@ jobs:
             --target web \
             --out-dir dashboard/dist/wasm \
             --out-name jits_xslt_wasm
-          wasm-opt -Oz --strip-debug dashboard/dist/wasm/jits_xslt_wasm_bg.wasm \
-            -o dashboard/dist/wasm/jits_xslt_wasm_bg.wasm
+          wasm-opt -Oz --strip-debug \
+            --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            dashboard/dist/wasm/jits_xslt_wasm_bg.wasm \
+            -o dashboard/dist/wasm/jits_xslt_wasm_bg.wasm \
+            || echo "wasm-opt skipped; using wasm-release output"
           cp dashboard/playground.html dashboard/dist/playground.html
       # The two XPath steps never stop the deploy: a failing gate or an
       # unexplained divergence shows on the dashboard (ci.yml blocks it on PRs).
