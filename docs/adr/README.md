@@ -12,3 +12,4 @@ This directory tracks major technical decisions for **JITS-XSLT-Solution**.
 | [ADR-0006](0006-multi-document-node-ref.md) | Multi-Document Node References (`NodeRef`) and `DocumentStore` | Accepted |
 | [ADR-0007](0007-xslt-compiled-ir-and-patterns.md) | Compiled XSLT 1.0 Stylesheet IR and Bottom-Up Pattern Matching | Accepted |
 | [ADR-0008](0008-xslt-runtime-result-tree-and-dispatch.md) | XSLT 1.0 Runtime Execution, Result Tree Construction, and Serialization | Accepted |
+| [ADR-0009](0009-step-3-3-sorting-keys-numbering-formatting-whitespace-and-attribute-sets.md) | Step 3.3: Sorting, Keys, Numbering, Decimal Formatting, Source Whitespace, and Attribute Sets | Accepted |
