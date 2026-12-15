@@ -149,6 +149,15 @@ def render_html(
     diff_pct = differential.get("parity_pct", 0.0)
     diff_matched = differential.get("matched", 0)
     diff_total = differential.get("total", 0)
+    diff_exact = differential.get("exact_matched")
+    diff_canon = differential.get("canonical_matched")
+    if diff_exact is not None and diff_canon is not None:
+        diff_label = (
+            f"libxslt Differential Parity ({diff_matched} / {diff_total} corpus cases "
+            f"&middot; {diff_exact} exact, {diff_canon} canonical)"
+        )
+    else:
+        diff_label = f"libxslt Differential Parity ({diff_matched} / {diff_total} corpus cases)" 
     generated_at = html.escape(str(conformance.get("generated_at", "")))
     suite_name = html.escape(str(conformance.get("suite", "XSLT 1.0 Conformance Suite")))
     sha_short = html.escape(commit_sha[:8] if commit_sha else "local")
@@ -214,7 +223,7 @@ def render_html(
       </div>
       <div class="card">
         <div class="kpi">{diff_pct:.1f}%</div>
-        <div class="label">libxslt Differential Parity ({diff_matched} / {diff_total} corpus cases)</div>
+        <div class="label">{diff_label}</div>
       </div>
       <div class="card">
         <div class="kpi">{totals['skipped']}</div>
