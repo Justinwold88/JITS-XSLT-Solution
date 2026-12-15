@@ -1137,9 +1137,7 @@ fn namespace_bindings(document: &Document, node: NodeId) -> HashMap<String, Stri
     let mut bindings = HashMap::new();
     for namespace in document.namespaces(node) {
         let prefix = document.local_name(namespace);
-        if !prefix.is_empty() {
-            bindings.insert(prefix.to_owned(), document.value(namespace).to_owned());
-        }
+        bindings.insert(prefix.to_owned(), document.value(namespace).to_owned());
     }
     bindings
 }
