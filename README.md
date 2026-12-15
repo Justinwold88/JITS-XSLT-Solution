@@ -5,6 +5,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Safety: forbid(unsafe_code)](https://img.shields.io/badge/unsafe-forbidden%20in%20core-brightgreen.svg)](docs/ARCHITECTURE.md)
 [![Status: Phase 3 - XSLT Core](https://img.shields.io/badge/phase-3%20%28XSLT%20Core%29-informational.svg)](#roadmap)
+[![Wiki](https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet.svg)](https://github.com/Justinwold88/JITS-XSLT-Solution/wiki)
 
 ## What It Does
 
@@ -25,11 +26,11 @@ Browsers have begun removing built-in XSLT support due to memory-safety risks in
 
 ![Four front ends share one safe XSLT and XPath core](docs/assets/architecture.png)
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/adr/`](docs/adr/README.md) for the full system design, data flow, and Architecture Decision Records.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/adr/`](docs/adr/README.md), and the [project Wiki](https://github.com/Justinwold88/JITS-XSLT-Solution/wiki) for the full system design, data flow, XPath 1.0 engine notes, and Architecture Decision Records.
 
 ## Installation
 
-> **Early Development**: Phases 1 (Harness & Workspace) and 2 (XPath 1.0) are complete, and the XPath 1.0 engine has passed Gate 2 (see the [live conformance dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)). XSLT evaluation is stubbed until Phase 3 (XSLT Core).
+> **Early Development**: Phases 1 (Harness & Workspace) and 2 (XPath 1.0) are complete, and the XPath 1.0 engine has passed Gate 2 at **437 / 437 (100%)** on the conformance suite with **988 / 988** corpus parity against `libxml2` (see the [live conformance dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)). XSLT evaluation is stubbed until Phase 3 (XSLT Core).
 
 ### From Source (Rust 1.80+)
 
@@ -60,7 +61,20 @@ cargo run -p jits-xslt-cli -- --help
 cargo run -p jits-xslt-cli -- stylesheet.xsl input.xml
 ```
 
-### Rust Library
+### Rust Library (XPath 1.0 — Available Now)
+
+```rust
+use jits_xslt_tree::{XmlParser, XmlRsParser};
+use jits_xslt_xpath::{evaluate, parse, Context};
+
+let xml = "<list><item id='1' name='one'/><item id='2' name='two'/></list>";
+let doc = XmlRsParser::with_secure_defaults().parse(xml)?;
+let expr = parse("//item[@id = '2']/@name")?;
+let value = evaluate(&expr, &Context::new(&doc))?;
+assert_eq!(value.to_string(&doc), "two");
+```
+
+### Rust Library (XSLT 1.0 — Phase 3)
 
 ```rust
 use jits_xslt_core::{EngineConfig, Stylesheet};
@@ -92,7 +106,7 @@ let _result = Stylesheet::compile("<xsl:stylesheet version=\"1.0\"/>", &config);
 | Phase | Weeks | Gate / Target | Status |
 | :--- | :--- | :--- | :--- |
 | **1. Harness** | 1–2 | Public CI conformance pass rate & `libxslt` differential harness | Passed |
-| **2. XPath 1.0** | 3–5 | 90%+ XPath conformance tests passing | Passed ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
+| **2. XPath 1.0** | 3–5 | 90%+ XPath conformance tests passing | Passed — 437/437 (100%) ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
 | **3. XSLT Core** | 6–9 | 80%+ OASIS XSLT suite passing | Next |
 | **4. WASM & Launch** | 10–12 | 90%+ conformance, live browser demo, speed/size benchmarks vs. `libxslt` WASM | Planned |
 | **5. Library v1** | 13–16 | 95%+ conformance, PyO3 Python package, C API subset, OSS-Fuzz | Planned |

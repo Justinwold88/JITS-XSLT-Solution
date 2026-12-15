@@ -11,3 +11,4 @@ This directory tracks major technical decisions for **JITS-XSLT-Solution**.
 | [ADR-0005](0005-sync-core-resource-loader.md) | Synchronous Core `ResourceLoader` Trait vs. Async Browser Fetch | Accepted |
 | [ADR-0006](0006-multi-document-node-ref.md) | Multi-Document Node References (`NodeRef`) and `DocumentStore` | Accepted |
 | [ADR-0007](0007-xslt-compiled-ir-and-patterns.md) | Compiled XSLT 1.0 Stylesheet IR and Bottom-Up Pattern Matching | Accepted |
+| [ADR-0008](0008-xslt-runtime-result-tree-and-dispatch.md) | XSLT 1.0 Runtime Execution, Result Tree Construction, and Serialization | Accepted |
