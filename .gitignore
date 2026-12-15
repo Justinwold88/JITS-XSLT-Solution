@@ -15,6 +15,7 @@
 
 # Python / Node / WASM build artifacts
 /pkg/
+/extensions/chromium/wasm/
 /node_modules/
 /.venv/
 __pycache__/

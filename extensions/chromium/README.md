@@ -1,22 +1,24 @@
-# JITS XSLT Toggle (Chrome & Edge Extension Shell)
+# JITS XSLT Toggle (Chrome & Edge Extension)
 
-Manifest V3 browser extension shell for **JITS-XSLT-Solution**, designed to run side by side with Phase 3 (`jits-xslt-core`) and wire directly into `jits-xslt-wasm` once Step 3.2–3.3 runtime execution lands.
+Manifest V3 browser extension for **JITS-XSLT-Solution**, wired to the pure-Rust `jits-xslt-wasm` engine so Chrome and Edge can render `<?xml-stylesheet?>` XML documents without `libxslt`.
 
-## Features in This Shell
+## Architecture
 
-- **Global & per-site on/off toggle** with live toolbar badge (`ON` / `OFF`).
-- **WASM-ready Manifest V3 CSP** (`script-src 'self' 'wasm-unsafe-eval'`).
-- **Zero-cost XML stylesheet detector** (`content.js` exits immediately on non-XML pages and detects `<?xml-stylesheet ... href="..."?>`).
-- **Enterprise policy ready**: ships `managed_schema.json` for `chrome.storage.managed` (`enabledByDefault`, `allowExternalResources`, `allowedOrigins`, `maxOutputBytes`), compatible with Chrome/Edge `ExtensionInstallForcelist` deployments.
+- **Background Service Worker (`background.js`)**: Lazily initializes `wasm/jits_xslt_wasm.js` + `wasm/jits_xslt_wasm_bg.wasm` under the extension's own `'wasm-unsafe-eval'` CSP (so target page CSPs cannot block WASM), enforces `chrome.storage.managed` policies (`enabledByDefault`, `allowExternalResources`, `allowedOrigins`, `maxOutputBytes`), and executes `transform_with_limits(xsl, xml, maxOutputBytes)`.
+- **Content Script (`content.js`)**: Exits immediately on non-XML documents; on XML pages with `<?xml-stylesheet ... href="..."?>`, fetches the XML and same-origin stylesheet (blocking cross-origin stylesheets unless permitted by policy), sends them to `background.js`, and replaces the raw XML tree view with the rendered HTML/XML DOM.
+- **Popup (`popup.html` / `popup.js`)**: Provides global and per-site toggles, live `ON`/`OFF` badge sync, and live `jits-xslt-wasm` version status.
 
-## Load Unpacked Locally (Chrome or Edge)
+## Build & Load Unpacked Locally (Chrome or Edge)
 
-1. Open `chrome://extensions` (or `edge://extensions`).
-2. Enable **Developer mode**.
+1. Build the WASM bundle into `extensions/chromium/wasm/` (ignored by Git):
+
+   ```bash
+   ./scripts/build_extension_wasm.sh
+   ```
+
+   *(Requires `wasm32-unknown-unknown` plus either `wasm-pack` or `wasm-bindgen-cli`.)*
+
+2. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
 3. Click **Load unpacked** and select `extensions/chromium/`.
-4. Pin **JITS XSLT Toggle** to verify the `ON`/`OFF` badge and per-site toggle popup.
-
-## Side-by-Side Wiring Plan
-
-- **Step 3.2**: Complete `Stylesheet::transform` in `jits-xslt-core`.
-- **Step 3.3**: Export `XsltProcessor` WASM bindings from `jits-xslt-wasm` into `extensions/chromium/wasm/` and replace the `content.js` hook to fetch same-origin stylesheets and render transformed HTML/XML live.
+4. Pin **JITS XSLT Toggle** — the popup will display `jits-xslt-wasm v0.1.0`.
+5. Test on any local XML file with an `<?xml-stylesheet type="text/xsl" href="..."?>` processing instruction served over `http://localhost` (for example, `python3 -m http.server` in a folder containing an XML + XSL pair).
