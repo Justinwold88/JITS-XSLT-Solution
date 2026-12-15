@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,202 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
-W3C_NS = {"t": "http://www.w3.org/2012/10/xslt-test-catalog"}
+W3C_CATALOG_NS = "http://www.w3.org/2012/10/xslt-test-catalog"
+W3C_NS = {"t": W3C_CATALOG_NS}
+
+_XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^?]*\?>\s*")
+_WRAPPER_OPEN = "<_jits_c14n_root_>"
+_WRAPPER_CLOSE = "</_jits_c14n_root_>"
+
+
+def _local_tag(tag: str) -> str:
+    """Return the local name of an ElementTree tag."""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def _strip_bom_and_xml_decl(text: str) -> str:
+    """Strip a leading UTF-8 BOM and optional XML declaration."""
+    cleaned = text.lstrip("\ufeff")
+    return _XML_DECL_RE.sub("", cleaned, count=1)
+
+
+def canonicalize_xml(text: str) -> str | None:
+    """Canonicalize an XML document or well-balanced XML fragment via C14N.
+
+    Returns the canonicalized inner XML string, or None if the input is not
+    parseable as XML (for example, HTML 4.01 or plain text output).
+    """
+    body = _strip_bom_and_xml_decl(text).strip()
+    if not body:
+        return ""
+
+    wrapped = f"{_WRAPPER_OPEN}{body}{_WRAPPER_CLOSE}"
+    try:
+        c14n = ET.canonicalize(wrapped, strip_text=False)
+        if c14n.startswith(_WRAPPER_OPEN) and c14n.endswith(_WRAPPER_CLOSE):
+            return c14n[len(_WRAPPER_OPEN) : -len(_WRAPPER_CLOSE)]
+        return c14n
+    except ET.ParseError:
+        pass
+
+    # Fallback for full documents with a DOCTYPE prolog that cannot be wrapped.
+    try:
+        return ET.canonicalize(body, strip_text=False)
+    except ET.ParseError:
+        return None
+
+
+def extract_string_value(text: str) -> str:
+    """Extract the XPath string value of an XML fragment, or raw text if non-XML."""
+    body = _strip_bom_and_xml_decl(text)
+    if not body:
+        return ""
+    try:
+        root = ET.fromstring(f"{_WRAPPER_OPEN}{body}{_WRAPPER_CLOSE}")
+        return "".join(root.itertext())
+    except ET.ParseError:
+        return body
+
+
+def _normalize_space(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _is_unimplemented_stderr(stderr: str) -> bool:
+    lowered = stderr.lower()
+    return "not yet implemented" in lowered or "is not implemented" in lowered
+
+
+def _regex_flags(flag_str: str) -> int:
+    flags = 0
+    if "i" in flag_str:
+        flags |= re.IGNORECASE
+    if "m" in flag_str:
+        flags |= re.MULTILINE
+    if "s" in flag_str:
+        flags |= re.DOTALL
+    if "x" in flag_str:
+        flags |= re.VERBOSE
+    return flags
+
+
+def evaluate_assertion(
+    assertion: ET.Element,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    test_set_dir: Path,
+) -> tuple[bool, str]:
+    """Evaluate a W3C catalog assertion element against a process result.
+
+    Returns (passed, failure_reason). Conservative by design: unsupported
+    XPath 2.0/3.0 assertion types return False rather than false positives.
+    """
+    tag = _local_tag(assertion.tag)
+
+    if tag == "all-of":
+        children = list(assertion)
+        if not children:
+            return False, "empty all-of assertion"
+        for child in children:
+            ok, reason = evaluate_assertion(child, returncode, stdout, stderr, test_set_dir)
+            if not ok:
+                return False, reason
+        return True, ""
+
+    if tag == "any-of":
+        children = list(assertion)
+        if not children:
+            return False, "empty any-of assertion"
+        last_reason = "output mismatch"
+        for child in children:
+            ok, reason = evaluate_assertion(child, returncode, stdout, stderr, test_set_dir)
+            if ok:
+                return True, ""
+            if reason:
+                last_reason = reason
+        return False, last_reason
+
+    if tag in {"error", "assert-serialization-error"}:
+        if returncode != 0 and not _is_unimplemented_stderr(stderr):
+            return True, ""
+        if _is_unimplemented_stderr(stderr):
+            return False, stderr.strip() or "unimplemented feature"
+        return False, "expected error but transform succeeded"
+
+    if returncode != 0:
+        return False, stderr.strip() or f"non-zero exit ({returncode})"
+
+    if tag == "assert-xml":
+        expected_text = ""
+        if "file" in assertion.attrib:
+            exp_file = test_set_dir / assertion.attrib["file"]
+            if not exp_file.exists():
+                return False, f"missing expected file: {assertion.attrib['file']}"
+            expected_text = exp_file.read_text(encoding="utf-8", errors="replace")
+        elif assertion.text is not None:
+            expected_text = assertion.text
+
+        actual_c14n = canonicalize_xml(stdout)
+        expected_c14n = canonicalize_xml(expected_text)
+        if actual_c14n is not None and expected_c14n is not None:
+            if actual_c14n == expected_c14n:
+                return True, ""
+            return False, "output mismatch"
+
+        # Non-XML fallback (e.g., HTML 4.01 or text output).
+        if _strip_bom_and_xml_decl(stdout).strip() == _strip_bom_and_xml_decl(expected_text).strip():
+            return True, ""
+        return False, "output mismatch"
+
+    if tag == "assert-string-value":
+        expected = assertion.text or ""
+        actual = extract_string_value(stdout)
+        if assertion.attrib.get("normalize-space") == "true":
+            actual = _normalize_space(actual)
+            expected = _normalize_space(expected)
+        if actual == expected:
+            return True, ""
+        return False, "string-value mismatch"
+
+    if tag == "assert-empty":
+        if _strip_bom_and_xml_decl(stdout).strip() == "":
+            return True, ""
+        return False, "expected empty output"
+
+    if tag == "assert-serialization-matches":
+        pattern = assertion.text or ""
+        flags = _regex_flags(assertion.attrib.get("flags", ""))
+        try:
+            if re.search(pattern, stdout, flags) is not None:
+                return True, ""
+            return False, "serialization regex mismatch"
+        except re.error as exc:
+            return False, f"unsupported regex: {exc}"
+
+    return False, f"unsupported assertion: {tag}"
+
+
+def evaluate_result(
+    result_el: ET.Element | None,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    test_set_dir: Path,
+) -> tuple[bool, str]:
+    """Evaluate the <result> element of a W3C catalog test case."""
+    if result_el is None:
+        return False, "missing <result> element"
+    children = list(result_el)
+    if not children:
+        return False, "empty <result> element"
+    for child in children:
+        ok, reason = evaluate_assertion(child, returncode, stdout, stderr, test_set_dir)
+        if not ok:
+            return False, reason
+    return True, ""
 
 
 def is_xslt10_applicable(test_case: ET.Element, test_set: ET.Element) -> tuple[bool, str]:
@@ -160,9 +356,6 @@ def run_w3c_suite(
 
             tc_name = tc.attrib.get("name", "unnamed")
             result_el = tc.find("t:result", W3C_NS)
-            expects_error = (
-                result_el is not None and result_el.find("t:error", W3C_NS) is not None
-            )
 
             try:
                 proc = subprocess.run(
@@ -172,32 +365,13 @@ def run_w3c_suite(
                     timeout=timeout_s,
                     check=False,
                 )
-                # Phase 1 note: "not yet implemented" is always a failure, even for error tests.
-                not_impl = "not yet implemented" in proc.stderr.lower()
-                if expects_error:
-                    passed = (proc.returncode != 0) and not not_impl
-                else:
-                    expected_el = (
-                        result_el.find("t:assert-xml", W3C_NS)
-                        if result_el is not None
-                        else None
-                    )
-                    expected_text = ""
-                    if expected_el is not None:
-                        if "file" in expected_el.attrib:
-                            exp_file = ts_path.parent / expected_el.attrib["file"]
-                            expected_text = (
-                                exp_file.read_text(encoding="utf-8", errors="replace").strip()
-                                if exp_file.exists()
-                                else ""
-                            )
-                        elif expected_el.text:
-                            expected_text = expected_el.text.strip()
-                    passed = (
-                        proc.returncode == 0
-                        and bool(expected_text)
-                        and proc.stdout.strip() == expected_text
-                    )
+                passed, failure_reason = evaluate_result(
+                    result_el,
+                    proc.returncode,
+                    proc.stdout,
+                    proc.stderr,
+                    ts_path.parent,
+                )
 
                 if passed:
                     totals["passed"] += 1
@@ -210,7 +384,7 @@ def run_w3c_suite(
                             {
                                 "test": tc_name,
                                 "category": category,
-                                "reason": (proc.stderr.strip() or "output mismatch")[:160],
+                                "reason": (failure_reason or "output mismatch")[:160],
                             }
                         )
             except subprocess.TimeoutExpired:
