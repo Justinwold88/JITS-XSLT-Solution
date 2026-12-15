@@ -23,9 +23,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Install xsltproc
-        run: sudo apt-get update && sudo apt-get install -y xsltproc
+      - name: Install xsltproc and binaryen (wasm-opt)
+        run: sudo apt-get update && sudo apt-get install -y xsltproc binaryen
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -35,6 +37,21 @@ jobs:
         run: cargo build --release -p jits-xslt-cli
       - name: Build the XPath conformance runner
         run: cargo build --release -p jits-xslt-conformance
+      - name: Build size-optimized WASM bundle for live playground
+        run: |
+          WB_VER="$(python3 -c "import re; m=re.search(r'name = \"wasm-bindgen\"\nversion = \"([^\"]+)\"', open('Cargo.lock').read()); print(m.group(1))")"
+          curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C /tmp
+          export PATH="/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl:${PATH}"
+          cargo build -p jits-xslt-wasm --target wasm32-unknown-unknown --profile wasm-release
+          mkdir -p dashboard/dist/wasm
+          wasm-bindgen target/wasm32-unknown-unknown/wasm-release/jits_xslt_wasm.wasm \
+            --target web \
+            --out-dir dashboard/dist/wasm \
+            --out-name jits_xslt_wasm
+          wasm-opt -Oz --strip-debug dashboard/dist/wasm/jits_xslt_wasm_bg.wasm \
+            -o dashboard/dist/wasm/jits_xslt_wasm_bg.wasm
+          cp dashboard/playground.html dashboard/dist/playground.html
       # The two XPath steps never stop the deploy: a failing gate or an
       # unexplained divergence shows on the dashboard (ci.yml blocks it on PRs).
       - name: Run the XPath 1.0 conformance suite
