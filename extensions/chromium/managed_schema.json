@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "properties": {
+    "enabledByDefault": {
+      "title": "Enable XSLT engine by default",
+      "description": "Controls whether JITS XSLT rendering is enabled globally for managed browsers.",
+      "type": "boolean"
+    },
+    "allowExternalResources": {
+      "title": "Allow external XSLT resources",
+      "description": "Whether xsl:include, xsl:import, and document() may fetch remote URIs (secure default: false).",
+      "type": "boolean"
+    },
+    "allowedOrigins": {
+      "title": "Allowed origins",
+      "description": "Optional list of origin prefixes (for example, https://intranet.example.com) permitted to run XSLT transforms.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "maxOutputBytes": {
+      "title": "Maximum output size in bytes",
+      "description": "Upper bound on serialized transformation output size (default: 33554432 / 32 MiB).",
+      "type": "integer",
+      "minimum": 65536,
+      "maximum": 134217728
+    }
+  }
+}
