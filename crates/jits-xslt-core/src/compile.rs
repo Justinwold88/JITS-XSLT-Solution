@@ -222,12 +222,28 @@ pub struct TemplateRule {
     pub body: Vec<TemplateNode>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct GlobalBinding {
+    pub(crate) name: ExpandedQName,
+    pub(crate) namespaces: HashMap<String, String>,
+    pub(crate) select: Option<CompiledExpression>,
+    pub(crate) body: Vec<TemplateNode>,
+}
+
+#[derive(Debug, Clone)]
+struct GlobalDeclaration {
+    import_precedence: u64,
+    document_order: u64,
+    binding: GlobalBinding,
+}
+
 /// A compiled XSLT 1.0 stylesheet and its runtime execution plan.
 #[derive(Debug)]
 pub struct Stylesheet {
     config: EngineConfig,
     template_rules: Vec<TemplateRule>,
     output_profile: OutputProfile,
+    pub(crate) global_variables: Vec<GlobalBinding>,
 }
 
 impl Stylesheet {
@@ -253,6 +269,7 @@ impl Stylesheet {
             template_rules: Vec::new(),
             output_declarations: Vec::new(),
             next_output_order: 0,
+            global_declarations: Vec::new(),
         };
         let root = document.document_element().ok_or_else(|| {
             XsltError::Compile("stylesheet document has no document element".to_owned())
@@ -268,6 +285,7 @@ impl Stylesheet {
             config: config.clone(),
             template_rules: compiler.template_rules,
             output_profile: merge_output_profile(compiler.output_declarations),
+            global_variables: merge_global_variables(compiler.global_declarations),
         })
     }
 
@@ -346,6 +364,7 @@ struct Compiler<'a> {
     template_rules: Vec<TemplateRule>,
     output_declarations: Vec<OutputDeclaration>,
     next_output_order: u64,
+    global_declarations: Vec<GlobalDeclaration>,
 }
 
 impl Compiler<'_> {
@@ -426,6 +445,7 @@ impl Compiler<'_> {
                 &mut self.template_rules,
                 &mut self.output_declarations,
                 &mut self.next_output_order,
+                &mut self.global_declarations,
             )?;
         }
         Ok(())
@@ -555,6 +575,7 @@ fn compile_top_level_node(
     rules: &mut Vec<TemplateRule>,
     output_declarations: &mut Vec<OutputDeclaration>,
     next_output_order: &mut u64,
+    global_declarations: &mut Vec<GlobalDeclaration>,
 ) -> Result<(), XsltError> {
     if document.kind(node) != NodeKind::Element {
         return Ok(());
@@ -600,6 +621,36 @@ fn compile_top_level_node(
             profile,
         });
         *next_output_order = next_output_order.saturating_add(1);
+        return Ok(());
+    }
+
+    if matches!(local, "variable" | "param") {
+        let name = resolve_qname(
+            document,
+            node,
+            &required_attribute(document, node, "name")?,
+            "global variable name",
+        )?;
+        let select = attribute(document, node, "select")
+            .map(|source| CompiledExpression::compile(&source, forwards_compatible))
+            .transpose()?;
+        if select.is_some() && !element_children(document, node).is_empty() {
+            return Err(XsltError::Compile(format!(
+                "top-level xsl:{local} cannot have both `select` and a template body"
+            )));
+        }
+        let binding = GlobalBinding {
+            name,
+            namespaces: namespace_bindings(document, node),
+            select,
+            body: compile_children(document, node, forwards_compatible)?,
+        };
+        global_declarations.push(GlobalDeclaration {
+            import_precedence: precedence,
+            document_order: *next_document_order,
+            binding,
+        });
+        *next_document_order = next_document_order.saturating_add(1);
         return Ok(());
     }
 
@@ -756,6 +807,23 @@ fn merge_output_profile(mut declarations: Vec<OutputDeclaration>) -> OutputProfi
             if !merged.cdata_section_elements.contains(&name) {
                 merged.cdata_section_elements.push(name);
             }
+        }
+    }
+    merged
+}
+
+fn merge_global_variables(mut declarations: Vec<GlobalDeclaration>) -> Vec<GlobalBinding> {
+    declarations
+        .sort_by_key(|declaration| (declaration.import_precedence, declaration.document_order));
+    let mut merged: Vec<GlobalBinding> = Vec::new();
+    for declaration in declarations {
+        if let Some(binding) = merged
+            .iter_mut()
+            .find(|binding| binding.name == declaration.binding.name)
+        {
+            *binding = declaration.binding;
+        } else {
+            merged.push(declaration.binding);
         }
     }
     merged

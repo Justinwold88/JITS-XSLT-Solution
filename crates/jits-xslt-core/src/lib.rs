@@ -12,6 +12,7 @@ use jits_xslt_xpath::XPathError;
 
 mod avt;
 mod compile;
+mod eval;
 mod pattern;
 mod result;
 mod uri;
