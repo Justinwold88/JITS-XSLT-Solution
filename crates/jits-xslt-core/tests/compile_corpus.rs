@@ -30,3 +30,21 @@ fn all_corpus_stylesheets_compile_and_produce_template_rules() {
         );
     }
 }
+
+#[test]
+fn recursive_string_replace_executes_the_real_world_corpus_case() {
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+    let stylesheet_source = std::fs::read_to_string(corpus.join("15-recursive-string-replace.xsl"))
+        .expect("read recursive string replacement stylesheet");
+    let input = std::fs::read_to_string(corpus.join("15-recursive-string-replace.xml"))
+        .expect("read recursive string replacement input");
+    let stylesheet = Stylesheet::compile(&stylesheet_source, &EngineConfig::secure_defaults())
+        .expect("compile recursive string replacement stylesheet");
+
+    assert_eq!(
+        stylesheet
+            .transform(&input)
+            .expect("run recursive replacement"),
+        "jits-xslt is fast; jits-xslt is in C."
+    );
+}

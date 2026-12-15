@@ -401,3 +401,31 @@ fn xsl_message_terminate_yes_aborts_transformation() {
         "xsl:message terminate='yes' must return a termination error"
     );
 }
+
+#[test]
+fn stylesheet_whitespace_is_stripped_but_xsl_text_is_preserved() {
+    let xsl = r#"
+        <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:output method="text"/>
+          <xsl:template match="/">
+            <xsl:text> keep </xsl:text>
+            <xsl:value-of select="'value'"/>
+          </xsl:template>
+        </xsl:stylesheet>
+    "#;
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(sheet.transform("<root/>").unwrap(), " keep value");
+}
+
+#[test]
+fn stylesheet_xml_space_preserve_keeps_whitespace_only_text() {
+    let xsl = r#"
+        <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:output method="text"/>
+          <xsl:template match="/" xml:space="preserve"><xsl:text>V</xsl:text>
+          </xsl:template>
+        </xsl:stylesheet>
+    "#;
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(sheet.transform("<root/>").unwrap(), "V\n          ");
+}
