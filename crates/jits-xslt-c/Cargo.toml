@@ -1,0 +1,19 @@
+[package]
+name = "jits-xslt-c"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Justinwold88/JITS-XSLT-Solution"
+authors = ["Justin Wold <justin@justintimesoftware.solutions>"]
+description = "C API (libxslt-style subset) for the pure-Rust JITS-XSLT-Solution XSLT 1.0 engine"
+publish = false
+
+[workspace]
+
+[lib]
+name = "jits_xslt_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+jits-xslt-core = { path = "../jits-xslt-core" }
