@@ -15,6 +15,7 @@ mod compile;
 mod eval;
 mod pattern;
 mod result;
+mod serialize;
 mod uri;
 
 pub use avt::{parse_avt, AvtError, AvtPart};

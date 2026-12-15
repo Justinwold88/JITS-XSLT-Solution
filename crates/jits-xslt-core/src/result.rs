@@ -1,7 +1,5 @@
 //! XSLT result-tree construction and serialization metadata.
 
-#![allow(dead_code)]
-
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;

@@ -328,8 +328,7 @@ impl Stylesheet {
 
     /// Transforms an XML document string into serialized bytes.
     pub fn transform_to_bytes(&self, xml: &str) -> Result<Vec<u8>, XsltError> {
-        let _ = (xml, &self.config);
-        Err(XsltError::NotImplemented)
+        crate::eval::transform(self, xml, &self.config)
     }
 }
 
