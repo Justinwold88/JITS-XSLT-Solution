@@ -1,7 +1,5 @@
 //! XSLT template dispatch, focus management, variables, and instruction evaluation.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 
 use jits_xslt_tree::{
@@ -15,12 +13,26 @@ use jits_xslt_xpath::{
 
 use crate::compile::{GlobalBinding, TemplateNode, TemplateRule};
 use crate::result::{OutputBudget, ResultBuilder, ResultTree};
+use crate::serialize::serialize_bytes;
 use crate::{
     CompiledAttribute, CompiledAttributeValue, CompiledAvtPart, CompiledExpression, EngineConfig,
     ExpandedQName, Stylesheet, XsltError,
 };
 
 const XSLT_NAMESPACE_URI: &str = "http://www.w3.org/1999/XSL/Transform";
+
+pub(crate) fn transform(
+    stylesheet: &Stylesheet,
+    xml: &str,
+    config: &EngineConfig,
+) -> Result<Vec<u8>, XsltError> {
+    let result = build_result_tree(stylesheet, xml, config)?;
+    serialize_bytes(
+        &result,
+        stylesheet.output_profile(),
+        config.max_output_bytes,
+    )
+}
 
 pub(crate) fn build_result_tree(
     stylesheet: &Stylesheet,

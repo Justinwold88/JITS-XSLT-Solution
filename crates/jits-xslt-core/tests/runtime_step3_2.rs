@@ -1,8 +1,7 @@
 //! Step 3.2 runtime acceptance & regression matrix (ADR-0008).
 //!
-//! Tests are marked `#[ignore]` while Step 3.2 runtime milestones are authored so
-//! `main` stays green. Run them locally as a live scorecard with:
-//! `cargo test -p jits-xslt-core --test runtime_step3_2 -- --ignored`
+//! Runtime acceptance and regression cases for the Step 3.2 implementation.
+//! Run them with `cargo test -p jits-xslt-core --test runtime_step3_2`.
 
 use std::collections::HashMap;
 
@@ -29,7 +28,6 @@ fn config_with_external_resources() -> EngineConfig {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn builtin_rules_traverse_elements_and_copy_text_only() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -40,7 +38,6 @@ fn builtin_rules_traverse_elements_and_copy_text_only() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn rule_conflict_prefers_import_precedence_then_priority_then_document_order() {
     let loader = MemoryLoader {
         resources: HashMap::from([(
@@ -72,7 +69,6 @@ fn rule_conflict_prefers_import_precedence_then_priority_then_document_order() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn modes_isolate_rules_and_builtin_recursion_preserves_mode() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -89,7 +85,6 @@ fn modes_isolate_rules_and_builtin_recursion_preserves_mode() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn apply_templates_updates_position_and_last_and_rejects_scalar_select() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -121,7 +116,6 @@ fn apply_templates_updates_position_and_last_and_rejects_scalar_select() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn call_template_preserves_focus_binds_params_and_supports_match_plus_name() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -145,7 +139,6 @@ fn call_template_preserves_focus_binds_params_and_supports_match_plus_name() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn apply_imports_invokes_lower_precedence_rule_in_same_mode() {
     let loader = MemoryLoader {
         resources: HashMap::from([(
@@ -176,7 +169,6 @@ fn apply_imports_invokes_lower_precedence_rule_in_same_mode() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn identity_transform_preserves_elements_attributes_and_children() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='xml' omit-xml-declaration='yes'/>\
@@ -192,7 +184,6 @@ fn identity_transform_preserves_elements_attributes_and_children() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn html_serialization_handles_void_elements_script_and_boolean_attributes() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='html' indent='no'/>\
@@ -225,7 +216,6 @@ fn html_serialization_handles_void_elements_script_and_boolean_attributes() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn enforces_recursion_depth_and_output_byte_limits() {
     let recurse_xsl =
         "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
@@ -271,7 +261,6 @@ fn enforces_recursion_depth_and_output_byte_limits() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn current_function_tracks_outer_node_inside_xpath_predicates() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -290,7 +279,6 @@ fn current_function_tracks_outer_node_inside_xpath_predicates() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn lazy_global_variables_resolve_out_of_order_and_reject_cycles() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -316,7 +304,6 @@ fn lazy_global_variables_resolve_out_of_order_and_reject_cycles() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn local_variable_shadows_global_and_restores_scope() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -335,7 +322,6 @@ fn local_variable_shadows_global_and_restores_scope() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn rtf_variable_supports_copy_of_and_string_conversion_and_attribute_last_wins() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='xml' omit-xml-declaration='yes'/>\
@@ -357,7 +343,6 @@ fn rtf_variable_supports_copy_of_and_string_conversion_and_attribute_last_wins()
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn disable_output_escaping_honors_element_text_only_and_html_auto_detects() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:template match='/'>\
@@ -379,7 +364,6 @@ fn disable_output_escaping_honors_element_text_only_and_html_auto_detects() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn forward_compatible_deferred_errors_and_fallbacks_behave_per_section_2_5() {
     let xsl = "<xsl:stylesheet version='1.1' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:output method='text'/>\
@@ -404,7 +388,6 @@ fn forward_compatible_deferred_errors_and_fallbacks_behave_per_section_2_5() {
 }
 
 #[test]
-#[ignore = "Step 3.2 runtime pending"]
 fn xsl_message_terminate_yes_aborts_transformation() {
     let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         <xsl:template match='/'>\
