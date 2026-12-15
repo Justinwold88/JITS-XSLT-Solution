@@ -451,6 +451,8 @@ def run_w3c_suite(
     )
     skip_reasons: dict[str, int] = defaultdict(int)
     sample_failures: list[dict[str, str]] = []
+    sf_map: dict[str, list[dict[str, str]]] = defaultdict(list)
+    rc: dict[str, int] = defaultdict(int)
 
     executed = 0
     for ts_ref in root.findall("t:test-set", W3C_NS):
@@ -461,6 +463,8 @@ def run_w3c_suite(
 
         parts = Path(rel_file).parts
         category = parts[1] if len(parts) >= 2 and parts[0] == "tests" else "misc"
+        ts_name = ts_ref.attrib.get("name", ts_path.stem)
+        ts_key = f"{category}/{ts_name}"
 
         try:
             ts_root = ET.parse(ts_path).getroot()
@@ -534,21 +538,18 @@ def run_w3c_suite(
                 else:
                     totals["failed"] += 1
                     categories[category]["failed"] += 1
+                    nr = (failure_reason or "output mismatch")[:160]
+                    rc[nr] += 1
+                    sf_map[ts_key].append({"test": tc_name, "reason": nr})
                     if len(sample_failures) < 50:
-                        sample_failures.append(
-                            {
-                                "test": tc_name,
-                                "category": category,
-                                "reason": (failure_reason or "output mismatch")[:160],
-                            }
-                        )
+                        sample_failures.append({"test": tc_name, "category": category, "test_set": ts_name, "reason": nr})
             except subprocess.TimeoutExpired:
                 totals["failed"] += 1
                 categories[category]["failed"] += 1
+                rc["timeout"] += 1
+                sf_map[ts_key].append({"test": tc_name, "reason": "timeout"})
                 if len(sample_failures) < 50:
-                    sample_failures.append(
-                        {"test": tc_name, "category": category, "reason": "timeout"}
-                    )
+                    sample_failures.append({"test": tc_name, "category": category, "test_set": ts_name, "reason": "timeout"})
             finally:
                 if is_tmp and xml_path.exists():
                     xml_path.unlink(missing_ok=True)
@@ -571,6 +572,10 @@ def run_w3c_suite(
         "categories": dict(sorted(categories.items())),
         "skip_reasons": dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])[:10]),
         "sample_failures": sample_failures,
+        "failure_clusters": {
+            "by_test_set": [{"test_set": k, "count": len(v), "sample_tests": [x["test"] for x in v[:5]], "top_reason": max({x["reason"] for x in v}, key=lambda m: sum(1 for x in v if x["reason"] == m))} for k, v in sorted(sf_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:40]],
+            "by_reason": [{"reason": k, "count": v} for k, v in sorted(rc.items(), key=lambda kv: (-kv[1], kv[0]))[:30]],
+        },
     }
 
 
