@@ -4,7 +4,7 @@
 //! secure defaults (external resource loading disabled, bounded recursion and
 //! output limits) and GIL release during compilation and transformation.
 
-#![allow(clippy::useless_conversion)]
+#![allow(clippy::useless_conversion, unexpected_cfgs)]
 
 use std::collections::HashMap;
 
