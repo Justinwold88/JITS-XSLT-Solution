@@ -160,3 +160,28 @@ jobs:
       - uses: amannn/action-semantic-pull-request@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  python-bindings:
+    name: Python Bindings (PyO3 + pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install maturin and pytest
+        run: python -m pip install "maturin>=1.7,<2.0" "pytest>=8.0"
+      - name: Format and lint jits-xslt-py
+        run: |
+          cargo fmt --manifest-path crates/jits-xslt-py/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/jits-xslt-py/Cargo.toml --lib -- -D warnings
+      - name: Build wheel and run pytest suite
+        run: |
+          python -m venv .venv-py
+          VIRTUAL_ENV="$PWD/.venv-py" maturin develop --manifest-path crates/jits-xslt-py/Cargo.toml
+          .venv-py/bin/python -m pip install "pytest>=8.0"
+          .venv-py/bin/pytest -v crates/jits-xslt-py/tests
