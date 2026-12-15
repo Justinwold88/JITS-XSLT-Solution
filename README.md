@@ -4,17 +4,17 @@
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Safety: forbid(unsafe_code)](https://img.shields.io/badge/unsafe-forbidden%20in%20core-brightgreen.svg)](docs/ARCHITECTURE.md)
-[![Status: Phase 3 - XSLT Core](https://img.shields.io/badge/phase-3%20%28XSLT%20Core%29-informational.svg)](#roadmap)
+[![Gate 3: 82.92% W3C XSLT 1.0](https://img.shields.io/badge/W3C%20XSLT%201.0-82.92%25%20%28Gate%203%20Passed%29-brightgreen.svg)](https://justinwold88.github.io/JITS-XSLT-Solution/)
 [![Wiki](https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet.svg)](https://github.com/Justinwold88/JITS-XSLT-Solution/wiki)
 
 ## What It Does
 
-`JITS-XSLT-Solution` provides one safe Rust core (`jits-xslt-tree`, `jits-xslt-xpath`, `jits-xslt-core`) exposed through four thin front ends:
+`JITS-XSLT-Solution` provides one safe Rust core (`jits-xslt-tree`, `jits-xslt-xpath`, `jits-xslt-core`) exposed through thin front ends:
 
-- **WASM browser polyfill (`jits-xslt-wasm`)**: drop-in `XSLTProcessor` replacement for styling raw XML pages without C code.
-- **CLI (`jits-xslt`)**: `xsltproc`-style command-line tool for scripts, publishing pipelines, and CI.
-- **Python binding** *(v1 / Weeks 13–16)*: PyO3 package for Python and `lxml` migration paths.
-- **C API** *(v1 / Weeks 13–16)*: subset of `libxslt`'s most-used calls for drop-in C/distro adoption.
+- **WASM browser engine & MV3 extension (`jits-xslt-wasm`, `extensions/chromium/`)**: pure-Rust WebAssembly XSLT processor and Manifest V3 Chrome/Edge toggle extension (verified live in Microsoft Edge) for rendering `<?xml-stylesheet?>` pages without C code.
+- **CLI (`jits-xslt`)**: `xsltproc`-style command-line tool (`--stringparam`, `-o`, `--allow-external-resources`, `--max-output-bytes`) for scripts, publishing pipelines, and CI.
+- **Python binding** *(Phase 5 / v1)*: PyO3 package for Python and `lxml` migration paths.
+- **C API** *(Phase 5 / v1)*: subset of `libxslt`'s most-used calls for drop-in C/distro adoption.
 
 ## Why It Exists
 
@@ -26,11 +26,17 @@ Browsers have begun removing built-in XSLT support due to memory-safety risks in
 
 ![Four front ends share one safe XSLT and XPath core](docs/assets/architecture.png)
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/adr/`](docs/adr/README.md), and the [project Wiki](https://github.com/Justinwold88/JITS-XSLT-Solution/wiki) for the full system design, data flow, XPath 1.0 engine notes, and Architecture Decision Records.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/adr/`](docs/adr/README.md), and the [project Wiki](https://github.com/Justinwold88/JITS-XSLT-Solution/wiki) for the full system design, data flow, XPath 1.0 & XSLT 1.0 engine notes, and Architecture Decision Records (ADR-0001 through ADR-0010).
+
+## Current Status (Gate 3 Passed)
+
+> **Gates 1, 2, and 3 are complete** on `main` (see the [live conformance dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)):
+> - **W3C XSLT 1.0 Conformance**: **1,680 / 2,026 (`82.92%`)** applicable tests passing (clears the ≥ 80% Gate 3 threshold by +59 tests).
+> - **`libxslt` Differential Parity**: **19 / 20 (`95.0%`)** canonical parity in CI (`20 / 20` exit 0; the single CI diff is Ubuntu `xsltproc` emitting HTML5 `<meta charset="UTF-8">` vs. XSLT 1.0 §16.2 `<meta http-equiv="Content-Type">`).
+> - **XPath 1.0 Conformance**: **437 / 437 (`100.0%`)** with **988 / 988** `libxml2` corpus parity.
+> - **Memory Safety & Fuzzing**: `0` `unsafe` blocks across core crates; 4 nightly `cargo-fuzz` targets (`parse_xml`, `parse_xpath`, `eval_xpath`, `transform_xslt`) with zero crashes across 1M+ runs each.
 
 ## Installation
-
-> **Early Development**: Phases 1 (Harness & Workspace) and 2 (XPath 1.0) are complete, and the XPath 1.0 engine has passed Gate 2 at **437 / 437 (100%)** on the conformance suite with **988 / 988** corpus parity against `libxml2` (see the [live conformance dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)). XSLT evaluation is stubbed until Phase 3 (XSLT Core).
 
 ### From Source (Rust 1.80+)
 
@@ -43,14 +49,16 @@ cargo build --workspace
 ### Run Quality Checks
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --all-targets
+cargo test --workspace --doc
 cargo check --target wasm32-unknown-unknown -p jits-xslt-wasm
 cargo run -p jits-xslt-conformance -- --min-pass-rate 90
+python3 scripts/check_safety.py
 ```
 
-The last command runs the XPath 1.0 conformance suite and checks the Gate 2 threshold. The suite, its case format and the comparison with libxml2 are described in [`tests/conformance/xpath/README.md`](tests/conformance/xpath/README.md).
+The conformance command runs the XPath 1.0 suite and enforces the Gate 2 threshold (see [`tests/conformance/xpath/README.md`](tests/conformance/xpath/README.md)).
 
 ## Usage Examples
 
@@ -59,6 +67,30 @@ The last command runs the XPath 1.0 conformance suite and checks the Gate 2 thre
 ```bash
 cargo run -p jits-xslt-cli -- --help
 cargo run -p jits-xslt-cli -- stylesheet.xsl input.xml
+cargo run -p jits-xslt-cli -- --stringparam title "Quarterly Report" -o report.html stylesheet.xsl input.xml
+cargo run -p jits-xslt-cli -- --allow-external-resources stylesheet.xsl input.xml
+```
+
+### Rust Library (XSLT 1.0 — Available Now)
+
+```rust
+use jits_xslt_core::{EngineConfig, Stylesheet, TransformOptions};
+
+let xsl = r#"
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:output method="text"/>
+  <xsl:param name="greeting" select="'Hello'"/>
+  <xsl:template match="/name">
+    <xsl:value-of select="$greeting"/>, <xsl:value-of select="."/>!
+  </xsl:template>
+</xsl:stylesheet>
+"#;
+
+let config = EngineConfig::secure_defaults();
+let stylesheet = Stylesheet::compile(xsl, &config)?;
+let options = TransformOptions::new().with_string_param("greeting", "Welcome");
+let output = stylesheet.transform_with_options("<name>JITS</name>", &options)?;
+assert_eq!(output.trim(), "Welcome, JITS!");
 ```
 
 ### Rust Library (XPath 1.0 — Available Now)
@@ -74,19 +106,15 @@ let value = evaluate(&expr, &Context::new(&doc))?;
 assert_eq!(value.to_string(&doc), "two");
 ```
 
-### Rust Library (XSLT 1.0 — Phase 3)
+### Chrome / Microsoft Edge MV3 Extension (`extensions/chromium/`)
 
-```rust
-use jits_xslt_core::{EngineConfig, Stylesheet};
-
-let config = EngineConfig::secure_defaults();
-assert!(!config.allow_external_resources);
-
-// Stylesheet compilation and transformation land in Phase 3 (Weeks 6-9).
-let _result = Stylesheet::compile("<xsl:stylesheet version=\"1.0\"/>", &config);
+```bash
+./scripts/build_extension_wasm.sh
 ```
 
-### Browser Polyfill *(Phase 4 — Weeks 10–12)*
+Then load `extensions/chromium/` as an unpacked extension in `chrome://extensions` or `edge://extensions` to render `<?xml-stylesheet?>` XML/RSS documents with the pure-Rust WASM engine. See [`extensions/chromium/README.md`](extensions/chromium/README.md) for details.
+
+### Drop-In Browser Polyfill *(Phase 4 — Next)*
 
 ```html
 <script type="module" src="https://unpkg.com/jits-xslt-solution/polyfill.js"></script>
@@ -94,10 +122,10 @@ let _result = Stylesheet::compile("<xsl:stylesheet version=\"1.0\"/>", &config);
 
 ## Tech Stack
 
-- **Core Engine**: Rust (2021 edition), `#![forbid(unsafe_code)]`, arena-allocated XML tree, string interning
-- **WASM Front End**: `wasm-bindgen` targeting `wasm32-unknown-unknown`
-- **Testing & Verification**: OASIS XSLT/XPath conformance suite, an XPath 1.0 conformance suite with a 90% CI gate, differential testing against `libxslt` (`xsltproc`) and libxml2's XPath (`lxml`), `proptest`, `cargo-fuzz` / OSS-Fuzz
-- **CI/CD & Security**: GitHub Actions, `rustfmt`, `clippy -D warnings`, `cargo-audit`, `cargo-deny`, Secret Scanning & Push Protection
+- **Core Engine**: Rust (2021 edition, MSRV 1.80), `#![forbid(unsafe_code)]`, arena-allocated XML tree, string interning, `OnceCell` per-transform `DocumentStore`
+- **WASM & Browser Front End**: `wasm-bindgen` targeting `wasm32-unknown-unknown`, Manifest V3 Chrome/Edge extension
+- **Testing & Verification**: W3C/OASIS XSLT 1.0 conformance suite, XPath 1.0 conformance suite (90% per-section CI gate), canonical differential testing against `libxslt` (`xsltproc`) and `libxml2` (`lxml`), `cargo-fuzz` nightly fuzzing (`parse_xml`, `parse_xpath`, `eval_xpath`, `transform_xslt`)
+- **CI/CD & Security**: GitHub Actions, `rustfmt`, `clippy -D warnings`, `cargo-audit`, `cargo-deny`, Socket Security, Secret Scanning & Push Protection
 
 ## Roadmap
 
@@ -105,10 +133,10 @@ let _result = Stylesheet::compile("<xsl:stylesheet version=\"1.0\"/>", &config);
 
 | Phase | Weeks | Gate / Target | Status |
 | :--- | :--- | :--- | :--- |
-| **1. Harness** | 1–2 | Public CI conformance pass rate & `libxslt` differential harness | Passed |
-| **2. XPath 1.0** | 3–5 | 90%+ XPath conformance tests passing | Passed — 437/437 (100%) ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
-| **3. XSLT Core** | 6–9 | 80%+ OASIS XSLT suite passing | Next |
-| **4. WASM & Launch** | 10–12 | 90%+ conformance, live browser demo, speed/size benchmarks vs. `libxslt` WASM | Planned |
+| **1. Harness** | 1–2 | Public CI conformance pass rate & `libxslt` differential harness | **Passed** |
+| **2. XPath 1.0** | 3–5 | 90%+ XPath conformance tests passing | **Passed** — `437 / 437` (`100%`) ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
+| **3. XSLT Core** | 6–9 | 80%+ W3C XSLT 1.0 suite passing & `libxslt` parity | **Passed** — `1,680 / 2,026` (`82.92%`), `19 / 20` (`95.0%`) `libxslt` parity ([dashboard](https://justinwold88.github.io/JITS-XSLT-Solution/)) |
+| **4. WASM & Launch** | 10–12 | Drop-in `XSLTProcessor` npm polyfill, Chrome/Edge store launch, speed/size benchmarks vs. `libxslt` WASM | **Next** |
 | **5. Library v1** | 13–16 | 95%+ conformance, PyO3 Python package, C API subset, OSS-Fuzz | Planned |
 
 ## Contributing
