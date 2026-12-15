@@ -11,10 +11,15 @@ use jits_xslt_tree::TreeError;
 use jits_xslt_xpath::XPathError;
 
 mod avt;
+mod compile;
 mod pattern;
 mod uri;
 
 pub use avt::{parse_avt, AvtError, AvtPart};
+pub use compile::{
+    CompiledAttribute, CompiledAttributeValue, CompiledAvtPart, CompiledExpression, ExpandedQName,
+    Stylesheet, TemplateNode, TemplateRule,
+};
 pub use pattern::{KeyPatternResolver, Pattern, PatternBranch, PatternError};
 pub use uri::{resolve_relative_uri, UriError};
 
@@ -121,26 +126,6 @@ impl From<TreeError> for XsltError {
 impl From<XPathError> for XsltError {
     fn from(err: XPathError) -> Self {
         Self::XPath(err)
-    }
-}
-
-/// Compiled XSLT 1.0 stylesheet stub (wired to `compile.rs` in Step 3.1 Part 2).
-#[derive(Debug)]
-pub struct Stylesheet {
-    config: EngineConfig,
-}
-
-impl Stylesheet {
-    /// Compiles an XSLT 1.0 stylesheet document.
-    pub fn compile(xsl: &str, config: &EngineConfig) -> Result<Self, XsltError> {
-        let _ = (xsl, config);
-        Err(XsltError::NotImplemented)
-    }
-
-    /// Transforms an XML document string using the compiled stylesheet.
-    pub fn transform(&self, xml: &str) -> Result<String, XsltError> {
-        let _ = (xml, &self.config);
-        Err(XsltError::NotImplemented)
     }
 }
 

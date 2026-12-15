@@ -1,0 +1,32 @@
+use std::path::PathBuf;
+
+use jits_xslt_core::{EngineConfig, Stylesheet};
+
+#[test]
+fn all_corpus_stylesheets_compile_and_produce_template_rules() {
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+    let mut stylesheets: Vec<_> = std::fs::read_dir(&corpus)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", corpus.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "xsl"))
+        .collect();
+    stylesheets.sort();
+    assert_eq!(
+        stylesheets.len(),
+        20,
+        "expected the reviewed 20-file corpus"
+    );
+
+    for path in stylesheets {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        let stylesheet = Stylesheet::compile(&source, &EngineConfig::secure_defaults())
+            .unwrap_or_else(|error| panic!("{} failed to compile: {error}", path.display()));
+        assert!(
+            !stylesheet.template_rules().is_empty(),
+            "{} compiled without a template rule",
+            path.display()
+        );
+    }
+}

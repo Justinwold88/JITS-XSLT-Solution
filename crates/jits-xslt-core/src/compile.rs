@@ -1,0 +1,1543 @@
+//! Compile-time stylesheet loading, validation, and immutable rule IR.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use jits_xslt_tree::{Document, NodeId, NodeKind, XmlParser, XmlRsParser, XML_NAMESPACE_URI};
+use jits_xslt_xpath::{CompiledExpr, Context, Value};
+
+use crate::avt::{parse_avt, AvtPart};
+use crate::pattern::Pattern;
+use crate::{EngineConfig, NoopResourceLoader, ResourceLoader, XsltError};
+
+const XSLT_NAMESPACE_URI: &str = "http://www.w3.org/1999/XSL/Transform";
+
+/// A namespace-resolved QName used for template names and modes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExpandedQName {
+    /// Namespace URI, or `None` for unprefixed names.
+    pub namespace: Option<String>,
+    /// Local name.
+    pub local: String,
+}
+
+impl ExpandedQName {
+    /// Creates an expanded QName in no namespace.
+    #[must_use]
+    pub fn local(name: impl Into<String>) -> Self {
+        Self {
+            namespace: None,
+            local: name.into(),
+        }
+    }
+
+    /// Creates an expanded QName with an explicit namespace URI.
+    #[must_use]
+    pub fn with_namespace(namespace: impl Into<String>, local: impl Into<String>) -> Self {
+        Self {
+            namespace: Some(namespace.into()),
+            local: local.into(),
+        }
+    }
+}
+
+/// A parsed XPath expression, or syntax retained for forward-compatible
+/// evaluation if the XPath grammar is not supported by this processor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompiledExpression {
+    /// The XPath 1.0 grammar accepted the expression.
+    Parsed(CompiledExpr),
+    /// The source was invalid XPath but occurred in forward-compatible mode.
+    Deferred(String),
+}
+
+impl CompiledExpression {
+    /// Parses an expression, deferring syntax errors only in forward-compatible mode.
+    pub fn compile(source: &str, forwards_compatible: bool) -> Result<Self, XsltError> {
+        match CompiledExpr::compile(source) {
+            Ok(expression) => Ok(Self::Parsed(expression)),
+            Err(_error) if forwards_compatible => Ok(Self::Deferred(source.to_owned())),
+            Err(error) => Err(XsltError::XPath(error)),
+        }
+    }
+
+    /// Returns the expression's original source.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        match self {
+            Self::Parsed(expression) => expression.source(),
+            Self::Deferred(source) => source,
+        }
+    }
+
+    /// Evaluates the expression, compiling deferred source only when used.
+    pub fn evaluate(&self, context: &Context<'_>) -> Result<Value, XsltError> {
+        match self {
+            Self::Parsed(expression) => expression.evaluate(context).map_err(XsltError::XPath),
+            Self::Deferred(source) => CompiledExpr::compile(source)
+                .and_then(|expression| expression.evaluate(context))
+                .map_err(XsltError::XPath),
+        }
+    }
+}
+
+/// A literal result or instruction attribute in the compiled stylesheet IR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledAttribute {
+    /// Namespace URI of the attribute, if any.
+    pub namespace: Option<String>,
+    /// Local name of the attribute.
+    pub local_name: String,
+    /// Parsed or preserved value.
+    pub value: CompiledAttributeValue,
+}
+
+/// The compile-time representation of an attribute value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompiledAttributeValue {
+    /// An attribute not interpreted by XSLT.
+    Literal(String),
+    /// An attribute value template with parsed literal and expression pieces.
+    Avt(Vec<CompiledAvtPart>),
+    /// A non-AVT XPath expression attribute.
+    Expression(CompiledExpression),
+    /// A parsed XSLT pattern attribute.
+    Pattern(Pattern),
+}
+
+/// One literal or compiled expression segment of an AVT.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompiledAvtPart {
+    /// Literal text copied to the result.
+    Literal(String),
+    /// Parsed or forward-compatible deferred XPath expression.
+    Expression(CompiledExpression),
+}
+
+/// A node in a compiled template body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplateNode {
+    /// Character data in the stylesheet template.
+    Text(String),
+    /// A literal result element.
+    LiteralElement {
+        /// Element namespace URI, if present.
+        namespace: Option<String>,
+        /// Element local name.
+        local_name: String,
+        /// In-scope namespace bindings on the stylesheet element.
+        namespaces: Arc<HashMap<String, String>>,
+        /// Compiled output attributes.
+        attributes: Vec<CompiledAttribute>,
+        /// Child template nodes in source order.
+        children: Vec<TemplateNode>,
+    },
+    /// A known XSLT instruction, retained for later execution work.
+    Instruction {
+        /// XSLT instruction local name.
+        local_name: String,
+        /// In-scope namespace bindings on the stylesheet instruction element.
+        namespaces: Arc<HashMap<String, String>>,
+        /// Parsed instruction attributes.
+        attributes: Vec<CompiledAttribute>,
+        /// Child instructions or literal result nodes.
+        children: Vec<TemplateNode>,
+    },
+    /// Unknown XSLT instruction in forward-compatible mode.
+    ///
+    /// At runtime all `fallbacks` are instantiated in source order. An empty
+    /// list means instantiation signals the deferred XSLT error.
+    ForwardCompatibleUnknown {
+        /// Unknown instruction name.
+        local_name: String,
+        /// The content of every direct `xsl:fallback`, in document order.
+        fallbacks: Vec<Vec<TemplateNode>>,
+    },
+}
+
+/// One rule in the immutable compiled template-rule list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateRule {
+    /// One independent branch of the original `match` union.
+    pub pattern: Option<Pattern>,
+    /// The explicit priority or this branch's XSLT default priority.
+    pub priority: f64,
+    /// Import precedence; larger values override lower ones.
+    pub import_precedence: u64,
+    /// Document order within the fully expanded stylesheet tree.
+    pub document_order: u64,
+    /// Namespace-resolved template mode, if present.
+    pub mode: Option<ExpandedQName>,
+    /// Namespace-resolved name for a named template, if present.
+    pub name: Option<ExpandedQName>,
+    /// Compiled template body.
+    pub body: Vec<TemplateNode>,
+}
+
+/// A compiled XSLT 1.0 stylesheet. Transformation execution remains a later phase.
+#[derive(Debug)]
+pub struct Stylesheet {
+    config: EngineConfig,
+    template_rules: Vec<TemplateRule>,
+}
+
+impl Stylesheet {
+    /// Compiles an XSLT 1.0 stylesheet document, preserving the established signature.
+    pub fn compile(xsl: &str, config: &EngineConfig) -> Result<Self, XsltError> {
+        Self::compile_with_loader(xsl, config, &NoopResourceLoader, None)
+    }
+
+    /// Compiles with a host-provided loader and optional source base URI.
+    pub fn compile_with_loader(
+        xsl: &str,
+        config: &EngineConfig,
+        loader: &dyn ResourceLoader,
+        base_uri: Option<&str>,
+    ) -> Result<Self, XsltError> {
+        let document = Arc::new(parse_xml(xsl)?);
+        let mut compiler = Compiler {
+            config,
+            loader,
+            active_uris: Vec::new(),
+            next_precedence: 0,
+            next_document_order: 0,
+            template_rules: Vec::new(),
+        };
+        let root = document.document_element().ok_or_else(|| {
+            XsltError::Compile("stylesheet document has no document element".to_owned())
+        })?;
+        let root_info = stylesheet_root(&document, root)?;
+        let root_uri = base_uri.map(str::to_owned);
+        if let Some(uri) = &root_uri {
+            compiler.active_uris.push(uri.clone());
+        }
+        compiler.compile_module(document, root, root_uri, root_info)?;
+
+        Ok(Self {
+            config: config.clone(),
+            template_rules: compiler.template_rules,
+        })
+    }
+
+    /// Returns compiled rules in stylesheet source/import traversal order.
+    #[must_use]
+    pub fn template_rules(&self) -> &[TemplateRule] {
+        &self.template_rules
+    }
+
+    /// Returns a mode's matchable rules in conflict-resolution order:
+    /// import precedence, priority, then later document order, all descending.
+    #[must_use]
+    pub fn ranked_rules(&self, mode: Option<&ExpandedQName>) -> Vec<&TemplateRule> {
+        let mut rules: Vec<_> = self
+            .template_rules
+            .iter()
+            .filter(|rule| rule.pattern.is_some() && rule.mode.as_ref() == mode)
+            .collect();
+        rules.sort_by(|left, right| {
+            right
+                .import_precedence
+                .cmp(&left.import_precedence)
+                .then_with(|| right.priority.total_cmp(&left.priority))
+                .then_with(|| right.document_order.cmp(&left.document_order))
+        });
+        rules
+    }
+
+    /// Transforms an XML document string. Runtime execution lands in Step 3.2.
+    pub fn transform(&self, xml: &str) -> Result<String, XsltError> {
+        let _ = (xml, &self.config);
+        Err(XsltError::NotImplemented)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RootInfo {
+    root: NodeId,
+    forwards_compatible: bool,
+    simplified: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TopLevelNode {
+    document: Arc<Document>,
+    node: NodeId,
+    base_uri: Option<String>,
+    forwards_compatible: bool,
+    simplified_root: bool,
+}
+
+#[derive(Debug, Default)]
+struct ExpandedTopLevel {
+    imports: Vec<TopLevelNode>,
+    declarations: Vec<TopLevelNode>,
+}
+
+struct Compiler<'a> {
+    config: &'a EngineConfig,
+    loader: &'a dyn ResourceLoader,
+    active_uris: Vec<String>,
+    next_precedence: u64,
+    next_document_order: u64,
+    template_rules: Vec<TemplateRule>,
+}
+
+impl Compiler<'_> {
+    fn compile_module(
+        &mut self,
+        document: Arc<Document>,
+        root: NodeId,
+        base_uri: Option<String>,
+        info: RootInfo,
+    ) -> Result<(), XsltError> {
+        validate_root_attributes(&document, info)?;
+        if info.simplified {
+            let precedence = self.next_precedence;
+            self.next_precedence = self.next_precedence.saturating_add(1);
+            let body = vec![compile_element(
+                &document,
+                info.root,
+                info.forwards_compatible,
+            )?];
+            let pattern = Pattern::parse("/")
+                .map_err(|error| XsltError::InvalidPattern(error.to_string()))?;
+            self.push_rule(Some(pattern), 0.5, precedence, None, None, body);
+            return Ok(());
+        }
+
+        validate_import_order(&document, root)?;
+        let expanded = self.expand_includes(
+            Arc::clone(&document),
+            root,
+            base_uri.clone(),
+            info.forwards_compatible,
+            false,
+        )?;
+
+        for import in expanded.imports {
+            let href = required_attribute(&import.document, import.node, "href")?;
+            let resolved_uri = self.resolve_external(import.base_uri.as_deref(), &href)?;
+            if self.active_uris.contains(&resolved_uri) {
+                return Err(XsltError::ImportCycle(resolved_uri));
+            }
+            let source = self.loader.load(&resolved_uri)?;
+            let imported = Arc::new(parse_xml(&source)?);
+            let imported_root = imported.document_element().ok_or_else(|| {
+                XsltError::Compile(format!("imported stylesheet `{resolved_uri}` has no root"))
+            })?;
+            let root_info = stylesheet_root(&imported, imported_root)?;
+            self.active_uris.push(resolved_uri.clone());
+            let result = self.compile_module(
+                imported,
+                imported_root,
+                Some(resolved_uri.clone()),
+                root_info,
+            );
+            self.active_uris.pop();
+            result?;
+        }
+
+        let precedence = self.next_precedence;
+        self.next_precedence = self.next_precedence.saturating_add(1);
+        for declaration in expanded.declarations {
+            if declaration.simplified_root {
+                let body = vec![compile_element(
+                    &declaration.document,
+                    declaration.node,
+                    declaration.forwards_compatible,
+                )?];
+                let pattern = Pattern::parse("/")
+                    .map_err(|error| XsltError::InvalidPattern(error.to_string()))?;
+                self.push_rule(Some(pattern), 0.5, precedence, None, None, body);
+                continue;
+            }
+            compile_top_level_node(
+                &declaration.document,
+                declaration.node,
+                declaration.forwards_compatible,
+                precedence,
+                &mut self.next_document_order,
+                &mut self.template_rules,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn expand_includes(
+        &mut self,
+        document: Arc<Document>,
+        root: NodeId,
+        base_uri: Option<String>,
+        forwards_compatible: bool,
+        mut seen_non_import: bool,
+    ) -> Result<ExpandedTopLevel, XsltError> {
+        validate_import_order(&document, root)?;
+        let mut expanded = ExpandedTopLevel::default();
+        for child in element_children(&document, root) {
+            if is_xsl(&document, child, "import") {
+                if seen_non_import {
+                    return Err(XsltError::Compile(
+                        "xsl:import must precede every other top-level element".to_owned(),
+                    ));
+                }
+                expanded.imports.push(TopLevelNode {
+                    document: Arc::clone(&document),
+                    node: child,
+                    base_uri: base_uri.clone(),
+                    forwards_compatible,
+                    simplified_root: false,
+                });
+            } else if is_xsl(&document, child, "include") {
+                let href = required_attribute(&document, child, "href")?;
+                let resolved_uri = self.resolve_external(base_uri.as_deref(), &href)?;
+                if self.active_uris.contains(&resolved_uri) {
+                    return Err(XsltError::ImportCycle(resolved_uri));
+                }
+                let source = self.loader.load(&resolved_uri)?;
+                let included = Arc::new(parse_xml(&source)?);
+                let included_root = included.document_element().ok_or_else(|| {
+                    XsltError::Compile(format!("included stylesheet `{resolved_uri}` has no root"))
+                })?;
+                let root_info = stylesheet_root(&included, included_root)?;
+                self.active_uris.push(resolved_uri.clone());
+                let result = if root_info.simplified {
+                    let mut nested = ExpandedTopLevel::default();
+                    nested.declarations.push(TopLevelNode {
+                        document: Arc::clone(&included),
+                        node: included_root,
+                        base_uri: Some(resolved_uri.clone()),
+                        forwards_compatible: root_info.forwards_compatible,
+                        simplified_root: true,
+                    });
+                    Ok(nested)
+                } else {
+                    self.expand_includes(
+                        Arc::clone(&included),
+                        included_root,
+                        Some(resolved_uri.clone()),
+                        root_info.forwards_compatible,
+                        seen_non_import,
+                    )
+                };
+                self.active_uris.pop();
+                let nested = result?;
+                if !nested.declarations.is_empty() {
+                    seen_non_import = true;
+                }
+                expanded.imports.extend(nested.imports);
+                expanded.declarations.extend(nested.declarations);
+            } else {
+                seen_non_import = true;
+                expanded.declarations.push(TopLevelNode {
+                    document: Arc::clone(&document),
+                    node: child,
+                    base_uri: base_uri.clone(),
+                    forwards_compatible,
+                    simplified_root: false,
+                });
+            }
+        }
+        Ok(expanded)
+    }
+
+    fn resolve_external(&self, base_uri: Option<&str>, href: &str) -> Result<String, XsltError> {
+        if !self.config.allow_external_resources {
+            return Err(XsltError::ExternalResourceDisabled(href.to_owned()));
+        }
+        let resolved = self.loader.resolve(base_uri, href)?;
+        // XSLT 1.0 does not define fragment-selected stylesheet modules.
+        // Reject before loading or inspecting the active-URI cycle stack.
+        if resolved.contains('#') {
+            return Err(XsltError::Compile(format!(
+                "xsl:include/xsl:import URI must not contain a fragment: {resolved}"
+            )));
+        }
+        Ok(resolved)
+    }
+
+    fn push_rule(
+        &mut self,
+        pattern: Option<Pattern>,
+        priority: f64,
+        import_precedence: u64,
+        mode: Option<ExpandedQName>,
+        name: Option<ExpandedQName>,
+        body: Vec<TemplateNode>,
+    ) {
+        self.template_rules.push(TemplateRule {
+            pattern,
+            priority,
+            import_precedence,
+            document_order: self.next_document_order,
+            mode,
+            name,
+            body,
+        });
+        self.next_document_order = self.next_document_order.saturating_add(1);
+    }
+}
+
+fn compile_top_level_node(
+    document: &Document,
+    node: NodeId,
+    forwards_compatible: bool,
+    precedence: u64,
+    next_document_order: &mut u64,
+    rules: &mut Vec<TemplateRule>,
+) -> Result<(), XsltError> {
+    if document.kind(node) != NodeKind::Element {
+        return Ok(());
+    }
+    let namespace = document.namespace_uri(node);
+    if namespace.is_some_and(|namespace| namespace != XSLT_NAMESPACE_URI) {
+        return Ok(());
+    }
+    if namespace.is_none() {
+        return Err(XsltError::Compile(format!(
+            "no-namespace top-level element `{}` is not allowed",
+            document.local_name(node)
+        )));
+    }
+
+    let local = document.local_name(node);
+    if local == "template" {
+        compile_template(
+            document,
+            node,
+            forwards_compatible,
+            precedence,
+            next_document_order,
+            rules,
+        )?;
+        return Ok(());
+    }
+    if !is_known_top_level(local) {
+        if forwards_compatible {
+            return Ok(());
+        }
+        return Err(XsltError::Compile(format!(
+            "unknown XSLT top-level declaration `{local}`"
+        )));
+    }
+
+    validate_instruction_attributes(document, node, local, forwards_compatible)?;
+    validate_required_attributes(document, node, local)?;
+    validate_expression_attributes(document, node, local, forwards_compatible)?;
+    for child in element_children(document, node) {
+        // Top-level declarations such as attribute-set or variable may contain instructions.
+        let _ = compile_element(document, child, forwards_compatible)?;
+    }
+    Ok(())
+}
+
+fn compile_template(
+    document: &Document,
+    node: NodeId,
+    forwards_compatible: bool,
+    precedence: u64,
+    next_document_order: &mut u64,
+    rules: &mut Vec<TemplateRule>,
+) -> Result<(), XsltError> {
+    validate_instruction_attributes(document, node, "template", forwards_compatible)?;
+    let match_source = attribute(document, node, "match");
+    let raw_name = attribute(document, node, "name");
+    let raw_mode = attribute(document, node, "mode");
+    if match_source.is_none() && raw_name.is_none() {
+        return Err(XsltError::Compile(
+            "xsl:template requires a match or name attribute".to_owned(),
+        ));
+    }
+    if raw_mode.is_some() && match_source.is_none() {
+        return Err(XsltError::Compile(
+            "xsl:template cannot specify mode without match".to_owned(),
+        ));
+    }
+    if attribute(document, node, "priority").is_some() && match_source.is_none() {
+        return Err(XsltError::Compile(
+            "xsl:template cannot specify priority without match".to_owned(),
+        ));
+    }
+    let name = match &raw_name {
+        Some(value) => Some(resolve_qname(document, node, value, "xsl:template name")?),
+        None => None,
+    };
+    let mode = match &raw_mode {
+        Some(value) => Some(resolve_qname(document, node, value, "xsl:template mode")?),
+        None => None,
+    };
+
+    let explicit_priority = match attribute(document, node, "priority") {
+        Some(value) => Some(
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| {
+                    XsltError::Compile(format!("invalid xsl:template priority `{value}`"))
+                })?,
+        ),
+        None => None,
+    };
+    let body = compile_children(document, node, forwards_compatible)?;
+    if let Some(pattern_source) = match_source {
+        let pattern = parse_pattern(document, node, &pattern_source)?;
+        let priorities = pattern.default_priorities();
+        for (index, default_priority) in priorities.into_iter().enumerate() {
+            let branch = pattern
+                .single_branch(index)
+                .expect("branch index came from pattern");
+            rules.push(TemplateRule {
+                pattern: Some(branch),
+                priority: explicit_priority.unwrap_or(default_priority),
+                import_precedence: precedence,
+                document_order: *next_document_order,
+                mode: mode.clone(),
+                name: name.clone(),
+                body: body.clone(),
+            });
+            *next_document_order = next_document_order.saturating_add(1);
+        }
+    } else {
+        rules.push(TemplateRule {
+            pattern: None,
+            priority: 0.0,
+            import_precedence: precedence,
+            document_order: *next_document_order,
+            mode,
+            name,
+            body,
+        });
+        *next_document_order = next_document_order.saturating_add(1);
+    }
+    Ok(())
+}
+
+fn compile_children(
+    document: &Document,
+    parent: NodeId,
+    forwards_compatible: bool,
+) -> Result<Vec<TemplateNode>, XsltError> {
+    let mut nodes = Vec::new();
+    for child in document.children(parent) {
+        match document.kind(child) {
+            NodeKind::Text => nodes.push(TemplateNode::Text(document.value(child).to_owned())),
+            NodeKind::Element => nodes.push(compile_element(document, child, forwards_compatible)?),
+            NodeKind::Comment
+            | NodeKind::ProcessingInstruction
+            | NodeKind::Root
+            | NodeKind::Attribute
+            | NodeKind::Namespace => {}
+        }
+    }
+    Ok(nodes)
+}
+
+fn compile_element(
+    document: &Document,
+    node: NodeId,
+    inherited_forwards_compatible: bool,
+) -> Result<TemplateNode, XsltError> {
+    let namespace = document.namespace_uri(node).map(str::to_owned);
+    if namespace.as_deref() == Some(XSLT_NAMESPACE_URI) {
+        let local = document.local_name(node);
+        if !is_known_instruction(local) {
+            if !inherited_forwards_compatible {
+                return Err(XsltError::Compile(format!(
+                    "unknown XSLT instruction `{local}` in a template"
+                )));
+            }
+            let mut fallbacks = Vec::new();
+            for child in element_children(document, node) {
+                if is_xsl(document, child, "fallback") {
+                    fallbacks.push(compile_children(
+                        document,
+                        child,
+                        inherited_forwards_compatible,
+                    )?);
+                }
+            }
+            return Ok(TemplateNode::ForwardCompatibleUnknown {
+                local_name: local.to_owned(),
+                fallbacks,
+            });
+        }
+        validate_instruction_attributes(document, node, local, inherited_forwards_compatible)?;
+        validate_required_attributes(document, node, local)?;
+        let namespaces = Arc::new(namespace_bindings(document, node));
+        let attributes =
+            compile_attributes(document, node, local, false, inherited_forwards_compatible)?;
+        let children = compile_children(document, node, inherited_forwards_compatible)?;
+        return Ok(TemplateNode::Instruction {
+            local_name: local.to_owned(),
+            namespaces,
+            attributes,
+            children,
+        });
+    }
+
+    let local_name = document.local_name(node).to_owned();
+    let forwards_compatible = literal_result_fcp(document, node, inherited_forwards_compatible);
+    validate_literal_result_attributes(document, node, forwards_compatible)?;
+    let namespaces = Arc::new(namespace_bindings(document, node));
+    let attributes = compile_attributes(document, node, &local_name, true, forwards_compatible)?;
+    let children = compile_children(document, node, forwards_compatible)?;
+    Ok(TemplateNode::LiteralElement {
+        namespace,
+        local_name,
+        namespaces,
+        attributes,
+        children,
+    })
+}
+
+fn compile_attributes(
+    document: &Document,
+    element: NodeId,
+    element_name: &str,
+    literal_result: bool,
+    forwards_compatible: bool,
+) -> Result<Vec<CompiledAttribute>, XsltError> {
+    let mut result = Vec::new();
+    for attribute_node in document.attributes(element) {
+        let namespace = document.namespace_uri(attribute_node).map(str::to_owned);
+        let local_name = document.local_name(attribute_node).to_owned();
+        let value = document.value(attribute_node).to_owned();
+        if !literal_result
+            && namespace.is_none()
+            && !allowed_attributes(element_name).contains(&local_name.as_str())
+            && forwards_compatible
+        {
+            continue;
+        }
+        if namespace.as_deref() == Some(XSLT_NAMESPACE_URI) {
+            if literal_result
+                && matches!(
+                    local_name.as_str(),
+                    "version"
+                        | "use-attribute-sets"
+                        | "extension-element-prefixes"
+                        | "exclude-result-prefixes"
+                )
+            {
+                continue;
+            }
+            if forwards_compatible {
+                continue;
+            }
+            return Err(XsltError::Compile(format!(
+                "disallowed XSLT-namespaced attribute `xsl:{local_name}`"
+            )));
+        }
+        if literal_result && namespace.as_deref() != Some(XML_NAMESPACE_URI) {
+            result.push(CompiledAttribute {
+                namespace,
+                local_name,
+                value: compile_avt(&value, forwards_compatible)?,
+            });
+            continue;
+        }
+        let compiled = if is_expression_attribute(element_name, &local_name) {
+            CompiledAttributeValue::Expression(CompiledExpression::compile(
+                &value,
+                forwards_compatible,
+            )?)
+        } else if is_pattern_attribute(element_name, &local_name) {
+            CompiledAttributeValue::Pattern(parse_pattern(document, element, &value)?)
+        } else if is_avt_attribute(element_name, &local_name) {
+            compile_avt(&value, forwards_compatible)?
+        } else {
+            CompiledAttributeValue::Literal(value)
+        };
+        result.push(CompiledAttribute {
+            namespace,
+            local_name,
+            value: compiled,
+        });
+    }
+    Ok(result)
+}
+
+fn compile_avt(
+    source: &str,
+    forwards_compatible: bool,
+) -> Result<CompiledAttributeValue, XsltError> {
+    let parts = parse_avt(source).map_err(|error| XsltError::InvalidAvt(error.to_string()))?;
+    let compiled = parts
+        .into_iter()
+        .map(|part| match part {
+            AvtPart::Literal(text) => Ok(CompiledAvtPart::Literal(text)),
+            AvtPart::Expression(source) => Ok(CompiledAvtPart::Expression(
+                CompiledExpression::compile(&source, forwards_compatible)?,
+            )),
+        })
+        .collect::<Result<Vec<_>, XsltError>>()?;
+    Ok(CompiledAttributeValue::Avt(compiled))
+}
+
+fn validate_expression_attributes(
+    document: &Document,
+    node: NodeId,
+    element_name: &str,
+    forwards_compatible: bool,
+) -> Result<(), XsltError> {
+    for attribute_name in ["select", "test", "use", "value"] {
+        if !is_expression_attribute(element_name, attribute_name) {
+            continue;
+        }
+        if let Some(expression) = attribute(document, node, attribute_name) {
+            let _ = CompiledExpression::compile(&expression, forwards_compatible)?;
+        }
+    }
+    for attribute_name in ["match", "count", "from"] {
+        if is_pattern_attribute(element_name, attribute_name) {
+            if let Some(pattern) = attribute(document, node, attribute_name) {
+                let _ = parse_pattern(document, node, &pattern)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_pattern(document: &Document, node: NodeId, source: &str) -> Result<Pattern, XsltError> {
+    Pattern::parse_with_namespaces(source, &namespace_bindings(document, node))
+        .map_err(|error| XsltError::InvalidPattern(error.to_string()))
+}
+
+fn namespace_bindings(document: &Document, node: NodeId) -> HashMap<String, String> {
+    let mut bindings = HashMap::new();
+    for namespace in document.namespaces(node) {
+        let prefix = document.local_name(namespace);
+        if !prefix.is_empty() {
+            bindings.insert(prefix.to_owned(), document.value(namespace).to_owned());
+        }
+    }
+    bindings
+}
+
+fn validate_root_attributes(document: &Document, info: RootInfo) -> Result<(), XsltError> {
+    let root = info.root;
+    if info.simplified {
+        return validate_literal_result_attributes(document, root, info.forwards_compatible);
+    }
+    let allowed = &[
+        "version",
+        "id",
+        "extension-element-prefixes",
+        "exclude-result-prefixes",
+    ][..];
+    validate_attributes(document, root, allowed, info.forwards_compatible)
+}
+
+fn validate_literal_result_attributes(
+    document: &Document,
+    element: NodeId,
+    forwards_compatible: bool,
+) -> Result<(), XsltError> {
+    for attribute_node in document.attributes(element) {
+        if document.namespace_uri(attribute_node) != Some(XSLT_NAMESPACE_URI) {
+            continue;
+        }
+        match document.local_name(attribute_node) {
+            "version"
+            | "use-attribute-sets"
+            | "extension-element-prefixes"
+            | "exclude-result-prefixes" => {}
+            other if forwards_compatible => {
+                let _ = other;
+            }
+            other => {
+                return Err(XsltError::Compile(format!(
+                    "disallowed attribute `xsl:{other}` on literal result element"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_instruction_attributes(
+    document: &Document,
+    element: NodeId,
+    element_name: &str,
+    forwards_compatible: bool,
+) -> Result<(), XsltError> {
+    let allowed = allowed_attributes(element_name);
+    validate_attributes(document, element, allowed, forwards_compatible)
+}
+
+fn validate_required_attributes(
+    document: &Document,
+    element: NodeId,
+    name: &str,
+) -> Result<(), XsltError> {
+    let required: &[&str] = match name {
+        "include" | "import" => &["href"],
+        "call-template" | "with-param" | "param" | "variable" | "attribute-set" => &["name"],
+        "value-of" | "copy-of" | "for-each" => &["select"],
+        "if" | "when" => &["test"],
+        "element" | "attribute" | "processing-instruction" => &["name"],
+        "key" => &["name", "match", "use"],
+        "strip-space" | "preserve-space" => &["elements"],
+        "namespace-alias" => &["stylesheet-prefix", "result-prefix"],
+        _ => &[],
+    };
+    for attribute_name in required {
+        if attribute(document, element, attribute_name).is_none() {
+            return Err(XsltError::Compile(format!(
+                "xsl:{name} is missing required `{attribute_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_attributes(
+    document: &Document,
+    element: NodeId,
+    allowed: &[&str],
+    forwards_compatible: bool,
+) -> Result<(), XsltError> {
+    for attribute_node in document.attributes(element) {
+        let namespace = document.namespace_uri(attribute_node);
+        if namespace.is_some_and(|namespace| namespace != XSLT_NAMESPACE_URI) {
+            continue;
+        }
+        let local = document.local_name(attribute_node);
+        if namespace == Some(XSLT_NAMESPACE_URI) {
+            if forwards_compatible {
+                continue;
+            }
+            return Err(XsltError::Compile(format!(
+                "XSLT-namespaced attribute `{local}` is not allowed here"
+            )));
+        }
+        if !allowed.contains(&local) && !forwards_compatible {
+            return Err(XsltError::Compile(format!(
+                "unknown or disallowed attribute `{local}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn allowed_attributes(element: &str) -> &'static [&'static str] {
+    match element {
+        "stylesheet" | "transform" => &[
+            "version",
+            "id",
+            "extension-element-prefixes",
+            "exclude-result-prefixes",
+        ],
+        "import" | "include" => &["href"],
+        "template" => &["match", "name", "priority", "mode"],
+        "apply-templates" => &["select", "mode"],
+        "apply-imports" | "choose" | "otherwise" | "fallback" | "comment" => &[],
+        "copy" => &["use-attribute-sets"],
+        "call-template" => &["name"],
+        "with-param" | "param" | "variable" => &["name", "select"],
+        "value-of" => &["select", "disable-output-escaping"],
+        "copy-of" | "for-each" => &["select"],
+        "if" | "when" => &["test"],
+        "sort" => &["select", "lang", "data-type", "order", "case-order"],
+        "element" => &["name", "namespace", "use-attribute-sets"],
+        "attribute" => &["name", "namespace"],
+        "text" => &["disable-output-escaping"],
+        "processing-instruction" => &["name"],
+        "number" => &[
+            "level",
+            "count",
+            "from",
+            "value",
+            "format",
+            "lang",
+            "letter-value",
+            "grouping-separator",
+            "grouping-size",
+        ],
+        "message" => &["terminate"],
+        "key" => &["name", "match", "use"],
+        "strip-space" | "preserve-space" => &["elements"],
+        "output" => &[
+            "method",
+            "version",
+            "encoding",
+            "omit-xml-declaration",
+            "standalone",
+            "doctype-public",
+            "doctype-system",
+            "cdata-section-elements",
+            "indent",
+            "media-type",
+        ],
+        "attribute-set" => &["name", "use-attribute-sets"],
+        "namespace-alias" => &["stylesheet-prefix", "result-prefix"],
+        "decimal-format" => &[
+            "name",
+            "decimal-separator",
+            "grouping-separator",
+            "infinity",
+            "minus-sign",
+            "NaN",
+            "percent",
+            "per-mille",
+            "zero-digit",
+            "digit",
+            "pattern-separator",
+        ],
+        _ => &[],
+    }
+}
+
+fn is_expression_attribute(element: &str, attribute: &str) -> bool {
+    match attribute {
+        "select" => matches!(
+            element,
+            "value-of"
+                | "copy-of"
+                | "apply-templates"
+                | "for-each"
+                | "variable"
+                | "param"
+                | "with-param"
+                | "sort"
+        ),
+        "test" => matches!(element, "if" | "when"),
+        "use" => element == "key",
+        "value" => element == "number",
+        _ => false,
+    }
+}
+
+fn is_pattern_attribute(element: &str, attribute: &str) -> bool {
+    matches!(
+        (element, attribute),
+        ("template", "match") | ("key", "match") | ("number", "count" | "from")
+    )
+}
+
+fn is_avt_attribute(element: &str, attribute: &str) -> bool {
+    matches!(
+        (element, attribute),
+        ("element", "name" | "namespace")
+            | ("attribute", "name" | "namespace")
+            | ("processing-instruction", "name")
+            | (
+                "number",
+                "format" | "lang" | "letter-value" | "grouping-separator" | "grouping-size"
+            )
+            | ("sort", "lang" | "data-type" | "order" | "case-order")
+    )
+}
+
+fn is_known_instruction(local: &str) -> bool {
+    matches!(
+        local,
+        "apply-templates"
+            | "apply-imports"
+            | "attribute"
+            | "call-template"
+            | "choose"
+            | "comment"
+            | "copy"
+            | "copy-of"
+            | "element"
+            | "fallback"
+            | "for-each"
+            | "if"
+            | "message"
+            | "number"
+            | "otherwise"
+            | "param"
+            | "processing-instruction"
+            | "sort"
+            | "text"
+            | "value-of"
+            | "variable"
+            | "when"
+            | "with-param"
+    )
+}
+
+fn is_known_top_level(local: &str) -> bool {
+    matches!(
+        local,
+        "template"
+            | "attribute-set"
+            | "decimal-format"
+            | "import"
+            | "include"
+            | "key"
+            | "namespace-alias"
+            | "output"
+            | "param"
+            | "preserve-space"
+            | "strip-space"
+            | "variable"
+    )
+}
+
+fn stylesheet_root(document: &Document, root: NodeId) -> Result<RootInfo, XsltError> {
+    if document.kind(root) != NodeKind::Element {
+        return Err(XsltError::Compile(
+            "stylesheet root is not an element".to_owned(),
+        ));
+    }
+    let namespace = document.namespace_uri(root);
+    if namespace == Some(XSLT_NAMESPACE_URI)
+        && matches!(document.local_name(root), "stylesheet" | "transform")
+    {
+        let version = attribute(document, root, "version").ok_or_else(|| {
+            XsltError::Compile("xsl:stylesheet/xsl:transform is missing version".to_owned())
+        })?;
+        return Ok(RootInfo {
+            root,
+            forwards_compatible: version_is_forward_compatible(&version),
+            simplified: false,
+        });
+    }
+
+    if namespace == Some(XSLT_NAMESPACE_URI) {
+        return Err(XsltError::Compile(format!(
+            "unknown XSLT stylesheet root `{}`",
+            document.local_name(root)
+        )));
+    }
+    let version = xsl_attribute(document, root, "version").ok_or_else(|| {
+        XsltError::Compile("literal-result stylesheet is missing xsl:version".to_owned())
+    })?;
+    Ok(RootInfo {
+        root,
+        forwards_compatible: version_is_forward_compatible(&version),
+        simplified: true,
+    })
+}
+
+fn version_is_forward_compatible(version: &str) -> bool {
+    match version.trim().parse::<f64>() {
+        Ok(number) => number != 1.0,
+        Err(_) => true,
+    }
+}
+
+fn literal_result_fcp(document: &Document, node: NodeId, inherited: bool) -> bool {
+    xsl_attribute(document, node, "version")
+        .map(|version| version_is_forward_compatible(&version))
+        .unwrap_or(inherited)
+}
+
+fn validate_import_order(document: &Document, root: NodeId) -> Result<(), XsltError> {
+    let mut seen_non_import = false;
+    for child in element_children(document, root) {
+        if is_xsl(document, child, "import") {
+            if seen_non_import {
+                return Err(XsltError::Compile(
+                    "xsl:import must precede every other top-level element".to_owned(),
+                ));
+            }
+        } else {
+            seen_non_import = true;
+        }
+    }
+    Ok(())
+}
+
+fn required_attribute(document: &Document, node: NodeId, name: &str) -> Result<String, XsltError> {
+    attribute(document, node, name).ok_or_else(|| {
+        XsltError::Compile(format!("{} is missing `{name}`", document.local_name(node)))
+    })
+}
+
+fn attribute(document: &Document, node: NodeId, name: &str) -> Option<String> {
+    document
+        .attribute_by_name(node, name)
+        .map(|attribute| document.value(attribute).to_owned())
+}
+
+fn xsl_attribute(document: &Document, node: NodeId, name: &str) -> Option<String> {
+    document.attributes(node).find_map(|attribute| {
+        (document.namespace_uri(attribute) == Some(XSLT_NAMESPACE_URI)
+            && document.local_name(attribute) == name)
+            .then(|| document.value(attribute).to_owned())
+    })
+}
+
+fn element_children(document: &Document, parent: NodeId) -> Vec<NodeId> {
+    document
+        .children(parent)
+        .filter(|&node| document.kind(node) == NodeKind::Element)
+        .collect()
+}
+
+fn is_xsl(document: &Document, node: NodeId, local: &str) -> bool {
+    document.namespace_uri(node) == Some(XSLT_NAMESPACE_URI) && document.local_name(node) == local
+}
+
+fn resolve_qname(
+    document: &Document,
+    node: NodeId,
+    value: &str,
+    description: &str,
+) -> Result<ExpandedQName, XsltError> {
+    let mut parts = value.split(':');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    let valid_name = |name: &str| {
+        let mut chars = name.chars();
+        matches!(chars.next(), Some(ch) if ch == '_' || ch.is_alphabetic())
+            && chars.all(|ch| ch == '_' || ch == '-' || ch == '.' || ch.is_alphanumeric())
+    };
+    let valid_second = match second {
+        None => true,
+        Some(part) => valid_name(part),
+    };
+    if !valid_name(first) || !valid_second || parts.next().is_some() {
+        return Err(XsltError::Compile(format!(
+            "invalid QName for {description}: `{value}`"
+        )));
+    }
+    match second {
+        None => Ok(ExpandedQName::local(first)),
+        Some(local) => {
+            if first == "xml" {
+                return Ok(ExpandedQName::with_namespace(XML_NAMESPACE_URI, local));
+            }
+            let bindings = namespace_bindings(document, node);
+            let uri = bindings.get(first).ok_or_else(|| {
+                XsltError::Compile(format!(
+                    "unbound namespace prefix `{first}` for {description}: `{value}`"
+                ))
+            })?;
+            Ok(ExpandedQName::with_namespace(uri.clone(), local))
+        }
+    }
+}
+
+fn parse_xml(source: &str) -> Result<Document, XsltError> {
+    XmlRsParser::with_secure_defaults()
+        .parse(source)
+        .map_err(XsltError::Tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{
+        CompiledAttributeValue, CompiledExpression, ExpandedQName, Stylesheet, TemplateNode,
+    };
+    use crate::{EngineConfig, ResourceLoader, XsltError};
+
+    struct MemoryLoader {
+        resources: HashMap<String, String>,
+    }
+
+    struct FragmentLoader;
+
+    impl ResourceLoader for FragmentLoader {
+        fn load(&self, _uri: &str) -> Result<String, XsltError> {
+            panic!("fragment rejection must happen before load")
+        }
+
+        fn resolve(&self, _base_uri: Option<&str>, _href: &str) -> Result<String, XsltError> {
+            Ok("https://example.test/base.xsl#embedded".to_owned())
+        }
+    }
+
+    impl ResourceLoader for MemoryLoader {
+        fn load(&self, uri: &str) -> Result<String, XsltError> {
+            self.resources
+                .get(uri)
+                .cloned()
+                .ok_or_else(|| XsltError::Compile(format!("missing test resource `{uri}`")))
+        }
+    }
+
+    fn config_with_external_resources() -> EngineConfig {
+        EngineConfig {
+            allow_external_resources: true,
+            ..EngineConfig::secure_defaults()
+        }
+    }
+
+    #[test]
+    fn accepts_xsl_roots_and_simplified_literal_result_stylesheets() {
+        for root in ["stylesheet", "transform"] {
+            let source = format!(
+                "<xsl:{root} version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'/>"
+            );
+            assert!(Stylesheet::compile(&source, &EngineConfig::default()).is_ok());
+        }
+        let simple = "<html xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xsl:version='1.0'><body/></html>";
+        let stylesheet = Stylesheet::compile(simple, &EngineConfig::default()).unwrap();
+        assert_eq!(stylesheet.template_rules().len(), 1);
+        assert_eq!(
+            stylesheet.template_rules()[0]
+                .pattern
+                .as_ref()
+                .unwrap()
+                .default_priorities(),
+            [0.5]
+        );
+    }
+
+    #[test]
+    fn requires_versions_and_valid_template_shape() {
+        let missing = "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'/>";
+        assert!(matches!(
+            Stylesheet::compile(missing, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+        let no_match_or_name = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(no_match_or_name, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+        let mode_without_match = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template name='named' mode='m'/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(mode_without_match, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_copy_of_and_message_doe_and_excludes_named_from_ranked_rules() {
+        let bad_copy_of = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><xsl:copy-of select='.' disable-output-escaping='yes'/></xsl:template></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(bad_copy_of, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+        let bad_message = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><xsl:message disable-output-escaping='yes'>hi</xsl:message></xsl:template></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(bad_message, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+
+        let mixed = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template name='helper'/><xsl:template match='/'/></xsl:stylesheet>";
+        let stylesheet = Stylesheet::compile(mixed, &EngineConfig::default()).unwrap();
+        assert_eq!(stylesheet.template_rules().len(), 2);
+        assert_eq!(stylesheet.ranked_rules(None).len(), 1);
+    }
+
+    #[test]
+    fn resolves_prefixed_modes_by_expanded_qname() {
+        let src = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:a='urn:m' xmlns:b='urn:m'><xsl:template match='x' mode='a:toc'/><xsl:template match='y' mode='b:toc'/></xsl:stylesheet>";
+        let stylesheet = Stylesheet::compile(src, &EngineConfig::default()).unwrap();
+        let toc = ExpandedQName::with_namespace("urn:m", "toc");
+        assert_eq!(stylesheet.ranked_rules(Some(&toc)).len(), 2);
+    }
+
+    #[test]
+    fn enforces_import_order_external_policy_and_fragments_before_loading() {
+        let out_of_order = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'/><xsl:import href='base.xsl'/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(out_of_order, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+
+        let import = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:import href='base.xsl'/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(import, &EngineConfig::default()),
+            Err(XsltError::ExternalResourceDisabled(_))
+        ));
+
+        let loader = MemoryLoader {
+            resources: HashMap::new(),
+        };
+        let fragment = import.replace("base.xsl", "base.xsl#embedded");
+        assert!(matches!(
+            Stylesheet::compile_with_loader(
+                &fragment,
+                &config_with_external_resources(),
+                &loader,
+                Some("https://example.test/main.xsl")
+            ),
+            Err(XsltError::Compile(message)) if message.contains("fragment")
+        ));
+
+        assert!(matches!(
+            Stylesheet::compile_with_loader(
+                import,
+                &config_with_external_resources(),
+                &FragmentLoader,
+                Some("https://example.test/main.xsl")
+            ),
+            Err(XsltError::Compile(message)) if message.contains("fragment")
+        ));
+
+        let allowed_loader = MemoryLoader {
+            resources: HashMap::from([(
+                "base.xsl".to_owned(),
+                "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'/>"
+                    .to_owned(),
+            )]),
+        };
+        assert!(matches!(
+            Stylesheet::compile_with_loader(
+                import,
+                &EngineConfig::default(),
+                &allowed_loader,
+                None
+            ),
+            Err(XsltError::ExternalResourceDisabled(_))
+        ));
+    }
+
+    #[test]
+    fn imports_get_lower_precedence_and_cycles_are_rejected() {
+        let loader = MemoryLoader {
+            resources: HashMap::from([(
+                "https://example.test/base.xsl".to_owned(),
+                "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='item' priority='10.0'/></xsl:stylesheet>".to_owned(),
+            )]),
+        };
+        let main = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:import href='base.xsl'/><xsl:template match='item'/></xsl:stylesheet>";
+        let stylesheet = Stylesheet::compile_with_loader(
+            main,
+            &config_with_external_resources(),
+            &loader,
+            Some("https://example.test/main.xsl"),
+        )
+        .unwrap();
+        let parent = stylesheet
+            .template_rules()
+            .iter()
+            .max_by_key(|rule| rule.import_precedence)
+            .unwrap();
+        assert_eq!(parent.import_precedence, 1);
+        assert!(stylesheet
+            .template_rules()
+            .iter()
+            .any(|rule| rule.priority == 10.0 && rule.import_precedence == 0));
+        assert_eq!(stylesheet.ranked_rules(None)[0].import_precedence, 1);
+        assert!(
+            stylesheet.ranked_rules(None)[0].priority < stylesheet.ranked_rules(None)[1].priority
+        );
+
+        let cycle_loader = MemoryLoader {
+            resources: HashMap::from([(
+                "https://example.test/b.xsl".to_owned(),
+                "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:import href='a.xsl'/></xsl:stylesheet>".to_owned(),
+            )]),
+        };
+        let cyclic = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:import href='b.xsl'/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile_with_loader(
+                cyclic,
+                &config_with_external_resources(),
+                &cycle_loader,
+                Some("https://example.test/a.xsl")
+            ),
+            Err(XsltError::ImportCycle(_))
+        ));
+    }
+
+    #[test]
+    fn forward_compatibility_defers_xpath_errors_and_records_fallbacks() {
+        let source = "<xsl:stylesheet version='1.1' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><xsl:value-of select='['/><xsl:future><xsl:fallback>one</xsl:fallback><xsl:fallback>two</xsl:fallback></xsl:future></xsl:template></xsl:stylesheet>";
+        let stylesheet = Stylesheet::compile(source, &EngineConfig::default()).unwrap();
+        let body = &stylesheet.template_rules()[0].body;
+        let expression = match &body[0] {
+            TemplateNode::Instruction { attributes, .. } => attributes
+                .iter()
+                .find_map(|attribute| match &attribute.value {
+                    CompiledAttributeValue::Expression(expression) => Some(expression),
+                    _ => None,
+                })
+                .unwrap(),
+            _ => panic!("expected value-of instruction"),
+        };
+        assert!(matches!(expression, CompiledExpression::Deferred(_)));
+        assert!(matches!(
+            &body[1],
+            TemplateNode::ForwardCompatibleUnknown { fallbacks, .. } if fallbacks.len() == 2
+        ));
+
+        let strict = source.replace("version='1.1'", "version='1.0'");
+        assert!(matches!(
+            Stylesheet::compile(&strict, &EngineConfig::default()),
+            Err(XsltError::XPath(_))
+        ));
+    }
+
+    #[test]
+    fn nested_literal_version_resets_forward_compatible_processing() {
+        let source = "<xsl:stylesheet version='1.1' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><html xsl:version='1.0'><xsl:future/></html></xsl:template></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(source, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+    }
+
+    #[test]
+    fn numeric_version_and_unknown_top_level_forward_compatibility() {
+        let strict_unknown = "<xsl:stylesheet version='1.00' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:future/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(strict_unknown, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+        let future_unknown = strict_unknown.replace("version='1.00'", "version='1.1'");
+        assert!(Stylesheet::compile(&future_unknown, &EngineConfig::default()).is_ok());
+        let no_namespace = "<xsl:stylesheet version='1.1' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><custom/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile(no_namespace, &EngineConfig::default()),
+            Err(XsltError::Compile(_))
+        ));
+    }
+
+    #[test]
+    fn include_shares_precedence_and_rejects_cycles_and_late_imports() {
+        let main = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:include href='fragment.xsl'/><xsl:template match='main'/></xsl:stylesheet>";
+        let loader = MemoryLoader {
+            resources: HashMap::from([(
+                "https://example.test/fragment.xsl".to_owned(),
+                "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='fragment'/></xsl:stylesheet>".to_owned(),
+            )]),
+        };
+        let stylesheet = Stylesheet::compile_with_loader(
+            main,
+            &config_with_external_resources(),
+            &loader,
+            Some("https://example.test/main.xsl"),
+        )
+        .unwrap();
+        assert_eq!(stylesheet.template_rules().len(), 2);
+        assert!(stylesheet
+            .template_rules()
+            .iter()
+            .all(|rule| rule.import_precedence == 0));
+
+        let cycle_loader = MemoryLoader {
+            resources: HashMap::from([(
+                "https://example.test/fragment.xsl".to_owned(),
+                "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:include href='main.xsl'/></xsl:stylesheet>".to_owned(),
+            )]),
+        };
+        let cyclic = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:include href='fragment.xsl'/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile_with_loader(
+                cyclic,
+                &config_with_external_resources(),
+                &cycle_loader,
+                Some("https://example.test/main.xsl")
+            ),
+            Err(XsltError::ImportCycle(_))
+        ));
+
+        let late_import_loader = MemoryLoader {
+            resources: HashMap::from([(
+                "https://example.test/inc.xsl".to_owned(),
+                "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:import href='base.xsl'/></xsl:stylesheet>".to_owned(),
+            )]),
+        };
+        let late_main = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'/><xsl:include href='inc.xsl'/></xsl:stylesheet>";
+        assert!(matches!(
+            Stylesheet::compile_with_loader(
+                late_main,
+                &config_with_external_resources(),
+                &late_import_loader,
+                Some("https://example.test/main.xsl")
+            ),
+            Err(XsltError::Compile(_))
+        ));
+    }
+}
