@@ -595,20 +595,8 @@ impl<'a> TransformContext<'a> {
                     local: document.local_name(node).to_owned(),
                 };
                 let source_namespaces = namespace_bindings(&document, node);
-                let attributes = document
-                    .attributes(node)
-                    .map(|attribute| {
-                        (
-                            ExpandedQName {
-                                namespace: document.namespace_uri(attribute).map(str::to_owned),
-                                local: document.local_name(attribute).to_owned(),
-                            },
-                            document.value(attribute).to_owned(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
                 self.result
-                    .start_element(name, &source_namespaces, attributes, true)?;
+                    .start_element(name, &source_namespaces, Vec::new(), true)?;
                 let result = self.with_child_scope(children);
                 self.result.end_element()?;
                 result
@@ -910,7 +898,9 @@ impl<'a> TransformContext<'a> {
         }
         let mut resolved_namespaces = Namespaces::new();
         for (prefix, uri) in namespaces {
-            resolved_namespaces.insert(prefix, uri);
+            if !prefix.is_empty() {
+                resolved_namespaces.insert(prefix, uri);
+            }
         }
         let variables = RuntimeVariables {
             scopes: &self.scopes,

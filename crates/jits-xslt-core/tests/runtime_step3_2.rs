@@ -429,3 +429,39 @@ fn stylesheet_xml_space_preserve_keeps_whitespace_only_text() {
     let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
     assert_eq!(sheet.transform("<root/>").unwrap(), "V\n          ");
 }
+
+#[test]
+fn literal_result_elements_use_default_namespace_without_changing_xpath_names() {
+    let xsl = r#"
+        <xsl:stylesheet version="1.0"
+            xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+            xmlns="http://www.w3.org/2000/svg">
+          <xsl:output method="xml" omit-xml-declaration="yes"/>
+          <xsl:template match="/">
+            <svg><rect/><xsl:value-of select="count(root)"/></svg>
+          </xsl:template>
+        </xsl:stylesheet>
+    "#;
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    let output = sheet.transform("<root/>").unwrap();
+    assert_eq!(
+        output,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/>1</svg>"
+    );
+    assert!(!output.contains("ns0:"));
+}
+
+#[test]
+fn xsl_copy_does_not_copy_source_attributes_or_children_implicitly() {
+    let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        <xsl:output method='xml' omit-xml-declaration='yes'/>\
+        <xsl:template match='root'><xsl:copy/></xsl:template>\
+    </xsl:stylesheet>";
+    let sheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    assert_eq!(
+        sheet
+            .transform("<root secret='do-not-leak'><child>hidden</child></root>")
+            .unwrap(),
+        "<root/>"
+    );
+}
