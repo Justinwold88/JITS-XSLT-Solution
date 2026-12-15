@@ -35,24 +35,25 @@ _HTML_VOID_TAG_RE = re.compile(
 )
 _WRAPPER_OPEN = "<_jits_c14n_root_>"
 _WRAPPER_CLOSE = "</_jits_c14n_root_>"
-_STYLESHEET_VER_RE = re.compile(r"<(?:[A-Za-z_][\w.-]*:)?(?:stylesheet|transform)\b[^>]*\bversion\s*=\s*['\"]([0-9]+\.[0-9]+)['\"]")
+_POST10_SYNTAX_RES = [
+    ("XPath 2.0 range operator (to)", re.compile(r"select\s*=\s*['\"][^'\"]*\b\d+\s+to\s+\d+\b")),
+    ("XSLT 2.0 sequence type (as=)", re.compile(r"<xsl:(?:variable|param|template|function|with-param)\b[^>]*\bas\s*=")),
+    ("XSLT 2.0 mode (#all/#default)", re.compile(r"\bmode\s*=\s*['\"]#")),
+    ("XPath 2.0 wildcard (*:name)", re.compile(r"\*:[A-Za-z_]")),
+]
 
 def _stylesheet_version_skip(xsl_path: Path, ts_name: str) -> str | None:
     if ts_name == "version":
         return None
     try:
-        head = xsl_path.read_text(encoding="utf-8", errors="replace")[:4096]
+        body = xsl_path.read_text(encoding="utf-8", errors="replace")[:16384]
     except OSError:
         return None
-    if "fallback" in head:
+    if "fallback" in body:
         return None
-    m = _STYLESHEET_VER_RE.search(head)
-    if m:
-        try:
-            if float(m.group(1)) >= 2.0:
-                return f"stylesheet version={m.group(1)} (non-1.0)"
-        except ValueError:
-            pass
+    for label, rx in _POST10_SYNTAX_RES:
+        if rx.search(body):
+            return label
     return None
 
 _POST_10_FEATURES = frozenset(
