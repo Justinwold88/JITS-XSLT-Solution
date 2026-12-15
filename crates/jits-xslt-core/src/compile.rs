@@ -175,6 +175,8 @@ pub enum TemplateNode {
         local_name: String,
         /// In-scope namespace bindings on the stylesheet element.
         namespaces: Arc<HashMap<String, String>>,
+        /// Attribute sets named by `xsl:use-attribute-sets`.
+        attribute_sets: Vec<ExpandedQName>,
         /// Compiled output attributes.
         attributes: Vec<CompiledAttribute>,
         /// Child template nodes in source order.
@@ -237,6 +239,60 @@ struct GlobalDeclaration {
     binding: GlobalBinding,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct KeyDefinition {
+    pub(crate) name: ExpandedQName,
+    pub(crate) pattern: Pattern,
+    pub(crate) use_expression: CompiledExpression,
+    pub(crate) namespaces: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpaceNameTest {
+    Any,
+    Namespace(String),
+    Name(ExpandedQName),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpaceRule {
+    pub(crate) test: SpaceNameTest,
+    pub(crate) preserve: bool,
+    pub(crate) import_precedence: u64,
+    pub(crate) document_order: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AttributeSetDefinition {
+    pub(crate) name: ExpandedQName,
+    pub(crate) uses: Vec<ExpandedQName>,
+    pub(crate) body: Vec<TemplateNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecimalFormat {
+    pub(crate) name: Option<ExpandedQName>,
+    pub(crate) decimal_separator: char,
+    pub(crate) grouping_separator: char,
+    pub(crate) infinity: String,
+    pub(crate) minus_sign: char,
+    pub(crate) nan: String,
+    pub(crate) percent: char,
+    pub(crate) per_mille: char,
+    pub(crate) zero_digit: char,
+    pub(crate) digit: char,
+    pub(crate) pattern_separator: char,
+}
+
+#[derive(Debug, Clone)]
+struct Step33Declaration {
+    document: Arc<Document>,
+    node: NodeId,
+    import_precedence: u64,
+    document_order: u64,
+    forwards_compatible: bool,
+}
+
 /// A compiled XSLT 1.0 stylesheet and its runtime execution plan.
 #[derive(Debug)]
 pub struct Stylesheet {
@@ -244,6 +300,10 @@ pub struct Stylesheet {
     template_rules: Vec<TemplateRule>,
     output_profile: OutputProfile,
     pub(crate) global_variables: Vec<GlobalBinding>,
+    pub(crate) keys: Vec<KeyDefinition>,
+    pub(crate) space_rules: Vec<SpaceRule>,
+    pub(crate) attribute_sets: Vec<AttributeSetDefinition>,
+    pub(crate) decimal_formats: Vec<DecimalFormat>,
 }
 
 impl Stylesheet {
@@ -270,6 +330,8 @@ impl Stylesheet {
             output_declarations: Vec::new(),
             next_output_order: 0,
             global_declarations: Vec::new(),
+            step33_declarations: Vec::new(),
+            next_top_level_order: 0,
         };
         let root = document.document_element().ok_or_else(|| {
             XsltError::Compile("stylesheet document has no document element".to_owned())
@@ -280,12 +342,18 @@ impl Stylesheet {
             compiler.active_uris.push(uri.clone());
         }
         compiler.compile_module(document, root, root_uri, root_info)?;
+        let (keys, space_rules, attribute_sets, decimal_formats) =
+            compile_step33_declarations(&compiler.step33_declarations)?;
 
         Ok(Self {
             config: config.clone(),
             template_rules: compiler.template_rules,
             output_profile: merge_output_profile(compiler.output_declarations),
             global_variables: merge_global_variables(compiler.global_declarations),
+            keys,
+            space_rules,
+            attribute_sets,
+            decimal_formats,
         })
     }
 
@@ -327,6 +395,7 @@ impl Stylesheet {
     }
 
     /// Transforms an XML document string into serialized bytes.
+    ///
     pub fn transform_to_bytes(&self, xml: &str) -> Result<Vec<u8>, XsltError> {
         crate::eval::transform(self, xml, &self.config)
     }
@@ -364,6 +433,8 @@ struct Compiler<'a> {
     output_declarations: Vec<OutputDeclaration>,
     next_output_order: u64,
     global_declarations: Vec<GlobalDeclaration>,
+    step33_declarations: Vec<Step33Declaration>,
+    next_top_level_order: u64,
 }
 
 impl Compiler<'_> {
@@ -435,6 +506,14 @@ impl Compiler<'_> {
                 self.push_rule(Some(pattern), 0.5, precedence, None, None, body);
                 continue;
             }
+            self.step33_declarations.push(Step33Declaration {
+                document: Arc::clone(&declaration.document),
+                node: declaration.node,
+                import_precedence: precedence,
+                document_order: self.next_top_level_order,
+                forwards_compatible: declaration.forwards_compatible,
+            });
+            self.next_top_level_order = self.next_top_level_order.saturating_add(1);
             compile_top_level_node(
                 &declaration.document,
                 declaration.node,
@@ -828,6 +907,333 @@ fn merge_global_variables(mut declarations: Vec<GlobalDeclaration>) -> Vec<Globa
     merged
 }
 
+type Step33Compiled = (
+    Vec<KeyDefinition>,
+    Vec<SpaceRule>,
+    Vec<AttributeSetDefinition>,
+    Vec<DecimalFormat>,
+);
+
+fn compile_step33_declarations(
+    declarations: &[Step33Declaration],
+) -> Result<Step33Compiled, XsltError> {
+    let mut keys = Vec::new();
+    let mut space_rules = Vec::new();
+    let mut attribute_sets = Vec::new();
+    let mut decimal_declarations = Vec::new();
+
+    for declaration in declarations {
+        let document = &declaration.document;
+        let node = declaration.node;
+        if !is_xsl(document, node, document.local_name(node)) {
+            continue;
+        }
+        let local = document.local_name(node);
+        match local {
+            "key" => {
+                let namespaces = namespace_bindings(document, node);
+                let name = resolve_qname(
+                    document,
+                    node,
+                    &required_attribute(document, node, "name")?,
+                    "xsl:key name",
+                )?;
+                let match_source = required_attribute(document, node, "match")?;
+                if contains_variable_reference(&match_source) {
+                    return Err(XsltError::Compile(
+                        "variable references are not allowed in xsl:key match patterns".to_owned(),
+                    ));
+                }
+                let pattern = parse_pattern(document, node, &match_source)?;
+                let use_source = required_attribute(document, node, "use")?;
+                if contains_variable_reference(&use_source) {
+                    return Err(XsltError::Compile(
+                        "variable references are not allowed in xsl:key use expressions".to_owned(),
+                    ));
+                }
+                let use_expression =
+                    CompiledExpression::compile(&use_source, declaration.forwards_compatible)?;
+                keys.push(KeyDefinition {
+                    name,
+                    pattern,
+                    use_expression,
+                    namespaces,
+                });
+            }
+            "strip-space" | "preserve-space" => {
+                let namespaces = namespace_bindings(document, node);
+                let tokens = required_attribute(document, node, "elements")?;
+                for token in xml_whitespace_tokens(&tokens) {
+                    let test = if token == "*" {
+                        SpaceNameTest::Any
+                    } else if let Some(prefix) = token.strip_suffix(":*") {
+                        let namespace = namespaces.get(prefix).ok_or_else(|| {
+                            XsltError::Compile(format!(
+                                "unbound prefix `{prefix}` in xsl:{local} elements"
+                            ))
+                        })?;
+                        SpaceNameTest::Namespace(namespace.clone())
+                    } else {
+                        SpaceNameTest::Name(resolve_qname(
+                            document,
+                            node,
+                            token,
+                            "xsl:strip-space/preserve-space elements",
+                        )?)
+                    };
+                    space_rules.push(SpaceRule {
+                        test,
+                        preserve: local == "preserve-space",
+                        import_precedence: declaration.import_precedence,
+                        document_order: declaration.document_order,
+                    });
+                }
+            }
+            "attribute-set" => {
+                let name = resolve_qname(
+                    document,
+                    node,
+                    &required_attribute(document, node, "name")?,
+                    "xsl:attribute-set name",
+                )?;
+                let uses = attribute(document, node, "use-attribute-sets")
+                    .unwrap_or_default()
+                    .split([' ', '\t', '\r', '\n'])
+                    .filter(|token| !token.is_empty())
+                    .map(|token| resolve_qname(document, node, token, "use-attribute-sets"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let body = compile_children(document, node, declaration.forwards_compatible)?;
+                for child in &body {
+                    match child {
+                        TemplateNode::Text(text) if text.chars().all(char::is_whitespace) => {}
+                        TemplateNode::Instruction { local_name, .. }
+                            if local_name == "attribute" => {}
+                        _ => {
+                            return Err(XsltError::Compile(
+                                "xsl:attribute-set may contain only xsl:attribute children"
+                                    .to_owned(),
+                            ))
+                        }
+                    }
+                }
+                attribute_sets.push(AttributeSetDefinition { name, uses, body });
+            }
+            "decimal-format" => decimal_declarations.push(declaration.clone()),
+            _ => {}
+        }
+    }
+
+    validate_attribute_set_cycles(&attribute_sets)?;
+    let decimal_formats = merge_decimal_formats(&decimal_declarations)?;
+    Ok((keys, space_rules, attribute_sets, decimal_formats))
+}
+
+fn contains_variable_reference(source: &str) -> bool {
+    let mut quote = None;
+    for ch in source.chars() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if ch == '$' {
+            return true;
+        }
+    }
+    false
+}
+
+fn xml_whitespace_tokens(source: &str) -> impl Iterator<Item = &str> {
+    source
+        .split([' ', '\t', '\r', '\n'])
+        .filter(|token| !token.is_empty())
+}
+
+fn validate_attribute_set_cycles(sets: &[AttributeSetDefinition]) -> Result<(), XsltError> {
+    fn visit(
+        name: &ExpandedQName,
+        sets: &[AttributeSetDefinition],
+        active: &mut Vec<ExpandedQName>,
+        visited: &mut Vec<ExpandedQName>,
+    ) -> Result<(), XsltError> {
+        if active.contains(name) {
+            return Err(XsltError::Compile(format!(
+                "circular xsl:attribute-set reference involving `{}`",
+                name.local
+            )));
+        }
+        if visited.contains(name) {
+            return Ok(());
+        }
+        active.push(name.clone());
+        for set in sets.iter().filter(|set| &set.name == name) {
+            for dependency in &set.uses {
+                visit(dependency, sets, active, visited)?;
+            }
+        }
+        active.pop();
+        visited.push(name.clone());
+        Ok(())
+    }
+
+    let mut visited = Vec::new();
+    for set in sets {
+        visit(&set.name, sets, &mut Vec::new(), &mut visited)?;
+    }
+    Ok(())
+}
+
+fn merge_decimal_formats(
+    declarations: &[Step33Declaration],
+) -> Result<Vec<DecimalFormat>, XsltError> {
+    #[derive(Debug, Clone)]
+    struct FieldValue<T> {
+        precedence: Option<u64>,
+        value: T,
+    }
+    #[derive(Debug, Clone)]
+    struct Merged {
+        name: Option<ExpandedQName>,
+        decimal_separator: FieldValue<char>,
+        grouping_separator: FieldValue<char>,
+        infinity: FieldValue<String>,
+        minus_sign: FieldValue<char>,
+        nan: FieldValue<String>,
+        percent: FieldValue<char>,
+        per_mille: FieldValue<char>,
+        zero_digit: FieldValue<char>,
+        digit: FieldValue<char>,
+        pattern_separator: FieldValue<char>,
+    }
+    fn initial(name: Option<ExpandedQName>) -> Merged {
+        fn field<T>(value: T) -> FieldValue<T> {
+            FieldValue {
+                precedence: None,
+                value,
+            }
+        }
+        Merged {
+            name,
+            decimal_separator: field('.'),
+            grouping_separator: field(','),
+            infinity: field("Infinity".to_owned()),
+            minus_sign: field('-'),
+            nan: field("NaN".to_owned()),
+            percent: field('%'),
+            per_mille: field('‰'),
+            zero_digit: field('0'),
+            digit: field('#'),
+            pattern_separator: field(';'),
+        }
+    }
+    fn set_field<T: Clone + PartialEq>(
+        field: &mut FieldValue<T>,
+        precedence: u64,
+        value: T,
+        attr_name: &str,
+    ) -> Result<(), XsltError> {
+        if field.precedence == Some(precedence) && field.value != value {
+            return Err(XsltError::Compile(format!(
+                "conflicting xsl:decimal-format `{attr_name}` values at equal import precedence"
+            )));
+        }
+        if field
+            .precedence
+            .map_or(true, |existing| precedence >= existing)
+        {
+            field.precedence = Some(precedence);
+            field.value = value;
+        }
+        Ok(())
+    }
+    fn parse_char(value: &str, name: &str) -> Result<char, XsltError> {
+        let mut chars = value.chars();
+        let character = chars.next().ok_or_else(|| {
+            XsltError::Compile(format!(
+                "xsl:decimal-format `{name}` must contain one character"
+            ))
+        })?;
+        if chars.next().is_some() {
+            return Err(XsltError::Compile(format!(
+                "xsl:decimal-format `{name}` must contain one character"
+            )));
+        }
+        Ok(character)
+    }
+
+    let mut merged: Vec<Merged> = Vec::new();
+    let mut sorted = declarations
+        .iter()
+        .filter(|declaration| is_xsl(&declaration.document, declaration.node, "decimal-format"))
+        .collect::<Vec<_>>();
+    sorted.sort_by_key(|declaration| (declaration.import_precedence, declaration.document_order));
+    for declaration in sorted {
+        let document = &declaration.document;
+        let node = declaration.node;
+        let name = attribute(document, node, "name")
+            .map(|value| resolve_qname(document, node, &value, "xsl:decimal-format name"))
+            .transpose()?;
+        let index = merged
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| {
+                merged.push(initial(name.clone()));
+                merged.len() - 1
+            });
+        let entry = &mut merged[index];
+        let precedence = declaration.import_precedence;
+        macro_rules! char_field {
+            ($xml:literal, $field:ident) => {
+                if let Some(value) = attribute(document, node, $xml) {
+                    set_field(
+                        &mut entry.$field,
+                        precedence,
+                        parse_char(&value, $xml)?,
+                        $xml,
+                    )?;
+                }
+            };
+        }
+        macro_rules! string_field {
+            ($xml:literal, $field:ident) => {
+                if let Some(value) = attribute(document, node, $xml) {
+                    set_field(&mut entry.$field, precedence, value, $xml)?;
+                }
+            };
+        }
+        char_field!("decimal-separator", decimal_separator);
+        char_field!("grouping-separator", grouping_separator);
+        string_field!("infinity", infinity);
+        char_field!("minus-sign", minus_sign);
+        string_field!("NaN", nan);
+        char_field!("percent", percent);
+        char_field!("per-mille", per_mille);
+        char_field!("zero-digit", zero_digit);
+        char_field!("digit", digit);
+        char_field!("pattern-separator", pattern_separator);
+    }
+    if !merged.iter().any(|entry| entry.name.is_none()) {
+        merged.push(initial(None));
+    }
+    Ok(merged
+        .into_iter()
+        .map(|entry| DecimalFormat {
+            name: entry.name,
+            decimal_separator: entry.decimal_separator.value,
+            grouping_separator: entry.grouping_separator.value,
+            infinity: entry.infinity.value,
+            minus_sign: entry.minus_sign.value,
+            nan: entry.nan.value,
+            percent: entry.percent.value,
+            per_mille: entry.per_mille.value,
+            zero_digit: entry.zero_digit.value,
+            digit: entry.digit.value,
+            pattern_separator: entry.pattern_separator.value,
+        })
+        .collect())
+}
+
 fn compile_template(
     document: &Document,
     node: NodeId,
@@ -997,6 +1403,9 @@ fn compile_element(
         let attributes =
             compile_attributes(document, node, local, false, inherited_forwards_compatible)?;
         let children = compile_children(document, node, inherited_forwards_compatible)?;
+        if matches!(local, "apply-templates" | "for-each") {
+            validate_sort_order(local, &children)?;
+        }
         return Ok(TemplateNode::Instruction {
             local_name: local.to_owned(),
             namespaces,
@@ -1010,14 +1419,42 @@ fn compile_element(
     validate_literal_result_attributes(document, node, forwards_compatible)?;
     let namespaces = Arc::new(namespace_bindings(document, node));
     let attributes = compile_attributes(document, node, &local_name, true, forwards_compatible)?;
+    let attribute_sets = xsl_attribute(document, node, "use-attribute-sets")
+        .unwrap_or_default()
+        .split([' ', '\t', '\r', '\n'])
+        .filter(|token| !token.is_empty())
+        .map(|token| resolve_qname(document, node, token, "xsl:use-attribute-sets"))
+        .collect::<Result<Vec<_>, _>>()?;
     let children = compile_children(document, node, forwards_compatible)?;
     Ok(TemplateNode::LiteralElement {
         namespace,
         local_name,
         namespaces,
+        attribute_sets,
         attributes,
         children,
     })
+}
+
+fn validate_sort_order(owner: &str, children: &[TemplateNode]) -> Result<(), XsltError> {
+    let mut seen_non_sort = false;
+    for child in children {
+        match child {
+            TemplateNode::Text(text)
+                if text
+                    .chars()
+                    .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n')) => {}
+            TemplateNode::Instruction { local_name, .. } if local_name == "sort" => {
+                if seen_non_sort {
+                    return Err(XsltError::Compile(format!(
+                        "xsl:sort must precede other children of xsl:{owner}"
+                    )));
+                }
+            }
+            _ => seen_non_sort = true,
+        }
+    }
+    Ok(())
 }
 
 fn compile_attributes(

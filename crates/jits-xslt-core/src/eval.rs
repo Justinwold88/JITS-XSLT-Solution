@@ -1,25 +1,57 @@
 //! XSLT template dispatch, focus management, variables, and instruction evaluation.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use jits_xslt_tree::{
-    DocId, Document, DocumentPool, DocumentStore, NodeId, NodeKind, NodeRef, XmlParser,
-    XmlRsParser, XML_NAMESPACE_URI,
+    AttributeType, DocId, Document, DocumentBuilder, DocumentPool, DocumentStore, NodeId, NodeKind,
+    NodeRef, XmlParser, XmlRsParser, XML_NAMESPACE_URI,
 };
 use jits_xslt_xpath::{
     Arity, Context, CoreFunctions, EvalLimits, ExpandedName, FunctionResolver, Namespaces, Value,
     VariableResolver, XPathError, XPathFunction,
 };
 
-use crate::compile::{GlobalBinding, TemplateNode, TemplateRule};
+use crate::compile::{
+    AttributeSetDefinition, DecimalFormat, GlobalBinding, KeyDefinition, SpaceNameTest, SpaceRule,
+    TemplateNode, TemplateRule,
+};
+use crate::decimal::format_number as format_decimal_number;
+use crate::numbering::format_numbers;
+use crate::pattern::Pattern;
 use crate::result::{OutputBudget, ResultBuilder, ResultTree};
 use crate::serialize::serialize_bytes;
+use crate::sort::{compare_keys, CaseOrder, SortDataType, SortOrder, SortSettings, SortValue};
 use crate::{
     CompiledAttribute, CompiledAttributeValue, CompiledAvtPart, CompiledExpression, EngineConfig,
     ExpandedQName, Stylesheet, XsltError,
 };
 
 const XSLT_NAMESPACE_URI: &str = "http://www.w3.org/1999/XSL/Transform";
+
+pub(crate) fn build_result_tree(
+    stylesheet: &Stylesheet,
+    xml: &str,
+    config: &EngineConfig,
+) -> Result<ResultTree, XsltError> {
+    let mut source = XmlRsParser::with_secure_defaults().parse(xml)?;
+    if stylesheet.space_rules.iter().any(|rule| !rule.preserve) {
+        source = strip_source_whitespace(&source, &stylesheet.space_rules)?;
+    }
+    let mut documents = DocumentPool::new();
+    documents.add(source);
+    let budget = OutputBudget::new(config.max_output_bytes);
+    let mut context = TransformContext::new(stylesheet, config, documents, budget);
+    context.dispatch(
+        NodeRef::primary(NodeId::ROOT),
+        None,
+        1,
+        1,
+        None,
+        HashMap::new(),
+    )?;
+    context.result.finish()
+}
 
 pub(crate) fn transform(
     stylesheet: &Stylesheet,
@@ -34,25 +66,148 @@ pub(crate) fn transform(
     )
 }
 
-pub(crate) fn build_result_tree(
-    stylesheet: &Stylesheet,
-    xml: &str,
-    config: &EngineConfig,
-) -> Result<ResultTree, XsltError> {
-    let source = XmlRsParser::with_secure_defaults().parse(xml)?;
-    let mut documents = DocumentPool::new();
-    documents.add(source);
-    let budget = OutputBudget::new(config.max_output_bytes);
-    let mut context = TransformContext::new(stylesheet, config, documents, budget);
-    context.dispatch(
-        NodeRef::primary(NodeId::ROOT),
-        None,
-        1,
-        1,
-        None,
-        HashMap::new(),
+fn strip_source_whitespace(source: &Document, rules: &[SpaceRule]) -> Result<Document, XsltError> {
+    let mut builder = DocumentBuilder::new();
+    if let Some(dtd) = source.dtd() {
+        builder.set_dtd(dtd.clone());
+    }
+    let mut namespaces = HashMap::new();
+    namespaces.insert("xml".to_owned(), XML_NAMESPACE_URI.to_owned());
+    copy_filtered_children(
+        source,
+        NodeId::ROOT,
+        &mut builder,
+        rules,
+        &namespaces,
+        false,
     )?;
-    context.result.finish()
+    Ok(builder.finish()?)
+}
+
+fn copy_filtered_children(
+    source: &Document,
+    parent: NodeId,
+    builder: &mut DocumentBuilder,
+    rules: &[SpaceRule],
+    inherited_namespaces: &HashMap<String, String>,
+    inherited_preserve: bool,
+) -> Result<(), XsltError> {
+    for child in source.children(parent) {
+        match source.kind(child) {
+            NodeKind::Element => {
+                let preserve = source.attributes(child).find_map(|attribute| {
+                    (source.namespace_uri(attribute) == Some(XML_NAMESPACE_URI)
+                        && source.local_name(attribute) == "space")
+                        .then_some(source.value(attribute))
+                });
+                let preserve = match preserve {
+                    Some("preserve") => true,
+                    Some("default") => false,
+                    _ => inherited_preserve,
+                };
+                let mut namespaces = inherited_namespaces.clone();
+                builder.start_element(&source.qualified_name(child))?;
+                for namespace in source.namespaces(child) {
+                    let prefix = source.local_name(namespace);
+                    if prefix == "xml" {
+                        continue;
+                    }
+                    let uri = source.value(namespace);
+                    let changed = namespaces.get(prefix).map(String::as_str).unwrap_or("") != uri;
+                    if changed {
+                        if prefix.is_empty() {
+                            builder.namespace(None, uri)?;
+                        } else if !uri.is_empty() {
+                            builder.namespace(Some(prefix), uri)?;
+                        }
+                    }
+                    namespaces.insert(prefix.to_owned(), uri.to_owned());
+                }
+                // An undeclared default namespace is absent from the XPath
+                // namespace axis. Recreate its reset when the output builder
+                // inherited a non-empty default from the parent.
+                if source
+                    .namespaces(child)
+                    .all(|namespace| !source.local_name(namespace).is_empty())
+                    && namespaces
+                        .get("")
+                        .is_some_and(|namespace| !namespace.is_empty())
+                {
+                    builder.namespace(None, "")?;
+                    namespaces.insert(String::new(), String::new());
+                }
+                let element_name = source.qualified_name(child);
+                for attribute in source.attributes(child) {
+                    let attribute_name = source.qualified_name(attribute);
+                    let is_declared_id = source
+                        .dtd()
+                        .and_then(|dtd| dtd.attribute_decl(&element_name, &attribute_name))
+                        .is_some_and(|declaration| declaration.ty == AttributeType::Id);
+                    let is_xml_id = source.namespace_uri(attribute) == Some(XML_NAMESPACE_URI)
+                        && source.local_name(attribute) == "id";
+                    if is_declared_id || is_xml_id {
+                        builder.id_attribute(&attribute_name, source.value(attribute))?;
+                    } else {
+                        builder.attribute(&attribute_name, source.value(attribute))?;
+                    }
+                }
+                copy_filtered_children(source, child, builder, rules, &namespaces, preserve)?;
+                builder.end_element()?;
+            }
+            NodeKind::Text => {
+                let parent_is_stripped = source.kind(parent) == NodeKind::Element
+                    && !inherited_preserve
+                    && should_strip_element(source, parent, rules);
+                if !parent_is_stripped || !source.value(child).chars().all(is_xml_whitespace) {
+                    builder.text(source.value(child))?;
+                }
+            }
+            NodeKind::Comment => builder.comment(source.value(child))?,
+            NodeKind::ProcessingInstruction => {
+                builder.processing_instruction(source.local_name(child), source.value(child))?
+            }
+            NodeKind::Root | NodeKind::Attribute | NodeKind::Namespace => {}
+        }
+    }
+    Ok(())
+}
+
+fn should_strip_element(document: &Document, element: NodeId, rules: &[SpaceRule]) -> bool {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let matches = match &rule.test {
+                SpaceNameTest::Any => true,
+                SpaceNameTest::Namespace(namespace) => {
+                    document.namespace_uri(element) == Some(namespace.as_str())
+                }
+                SpaceNameTest::Name(name) => {
+                    document.namespace_uri(element) == name.namespace.as_deref()
+                        && document.local_name(element) == name.local
+                }
+            };
+            matches.then_some((
+                rule.import_precedence,
+                match &rule.test {
+                    SpaceNameTest::Any => -0.5_f64,
+                    SpaceNameTest::Namespace(_) => -0.25_f64,
+                    SpaceNameTest::Name(_) => 0.0_f64,
+                },
+                rule.document_order,
+                rule.preserve,
+            ))
+        })
+        .max_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.total_cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+        })
+        .is_some_and(|rule| !rule.3)
+}
+
+fn is_xml_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\r' | '\n')
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +253,7 @@ struct TransformContext<'a> {
     scopes: Vec<HashMap<ExpandedQName, RuntimeValue>>,
     global_values: HashMap<ExpandedQName, RuntimeValue>,
     resolving_globals: HashSet<ExpandedQName>,
+    key_cache: RefCell<KeyIndexCache>,
 }
 
 impl<'a> TransformContext<'a> {
@@ -126,10 +282,10 @@ impl<'a> TransformContext<'a> {
             scopes: Vec::new(),
             global_values: HashMap::new(),
             resolving_globals: HashSet::new(),
+            key_cache: RefCell::new(KeyIndexCache::default()),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &mut self,
         node: NodeRef,
@@ -186,7 +342,6 @@ impl<'a> TransformContext<'a> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_rule(
         &mut self,
         rule: TemplateRule,
@@ -260,7 +415,7 @@ impl<'a> TransformContext<'a> {
             current_rule: None,
         };
         self.current_node = node;
-        let document = self.document_for(node)?.clone();
+        let document = (*self.document_for(node)?).clone();
         let result = match document.kind(node.node) {
             NodeKind::Root | NodeKind::Element => {
                 let children = document.children(node.node).collect::<Vec<_>>();
@@ -299,6 +454,7 @@ impl<'a> TransformContext<'a> {
                     namespace,
                     local_name,
                     namespaces,
+                    attribute_sets,
                     attributes,
                     children,
                 } => {
@@ -306,7 +462,8 @@ impl<'a> TransformContext<'a> {
                         namespace: namespace.clone(),
                         local: local_name.clone(),
                     };
-                    let mut output_attributes = Vec::with_capacity(attributes.len());
+                    let mut output_attributes = self.collect_attribute_sets(attribute_sets)?;
+                    output_attributes.reserve(attributes.len());
                     for attribute in attributes {
                         let value = self.attribute_value(attribute, namespaces)?;
                         output_attributes.push((
@@ -363,7 +520,7 @@ impl<'a> TransformContext<'a> {
             "if" => self.instruction_if(namespaces, attributes, children),
             "choose" => self.instruction_choose(children),
             "for-each" => self.instruction_for_each(namespaces, attributes, children),
-            "copy" => self.instruction_copy(namespaces, children),
+            "copy" => self.instruction_copy(namespaces, attributes, children),
             "copy-of" => self.instruction_copy_of(namespaces, attributes),
             "element" => self.instruction_element(namespaces, attributes, children),
             "attribute" => self.instruction_attribute(namespaces, attributes, children),
@@ -371,6 +528,7 @@ impl<'a> TransformContext<'a> {
             "processing-instruction" => {
                 self.instruction_processing_instruction(namespaces, attributes, children)
             }
+            "number" => self.instruction_number(namespaces, attributes),
             "variable" => self.instruction_variable(namespaces, attributes, children),
             "param" => {
                 let name = self.instruction_qname(attributes, namespaces, "name")?;
@@ -392,7 +550,7 @@ impl<'a> TransformContext<'a> {
         attributes: &[CompiledAttribute],
         children: &[TemplateNode],
     ) -> Result<(), XsltError> {
-        let selected = if let Some(expression) = expression_attribute(attributes, "select") {
+        let mut selected = if let Some(expression) = expression_attribute(attributes, "select") {
             match self.evaluate(expression, namespaces)? {
                 Value::NodeSet(nodes) => nodes,
                 value => {
@@ -412,6 +570,7 @@ impl<'a> TransformContext<'a> {
         let mode = literal_attribute(attributes, "mode")
             .map(|value| resolve_qname(&value, namespaces, "xsl:apply-templates mode"))
             .transpose()?;
+        self.sort_nodes(&mut selected, children)?;
         let params = self.with_params(children, namespaces)?;
         let size = selected.len();
         for (index, node) in selected.into_iter().enumerate() {
@@ -551,7 +710,7 @@ impl<'a> TransformContext<'a> {
         let expression = expression_attribute(attributes, "select").ok_or_else(|| {
             XsltError::Runtime("xsl:for-each has no select expression".to_owned())
         })?;
-        let selected = match self.evaluate(expression, namespaces)? {
+        let mut selected = match self.evaluate(expression, namespaces)? {
             Value::NodeSet(nodes) => nodes,
             value => {
                 return Err(XsltError::Runtime(format!(
@@ -560,6 +719,7 @@ impl<'a> TransformContext<'a> {
                 )))
             }
         };
+        self.sort_nodes(&mut selected, children)?;
         let old_focus = self.focus.clone();
         let old_current = self.current_node;
         let size = selected.len();
@@ -582,10 +742,11 @@ impl<'a> TransformContext<'a> {
 
     fn instruction_copy(
         &mut self,
-        _namespaces: &HashMap<String, String>,
+        namespaces: &HashMap<String, String>,
+        attributes: &[CompiledAttribute],
         children: &[TemplateNode],
     ) -> Result<(), XsltError> {
-        let document = self.document_for(self.focus.node)?.clone();
+        let document = (*self.document_for(self.focus.node)?).clone();
         let node = self.focus.node.node;
         match document.kind(node) {
             NodeKind::Root => self.with_child_scope(children),
@@ -595,8 +756,10 @@ impl<'a> TransformContext<'a> {
                     local: document.local_name(node).to_owned(),
                 };
                 let source_namespaces = namespace_bindings(&document, node);
+                let set_names = self.attribute_set_names(attributes, namespaces)?;
+                let set_attributes = self.collect_attribute_sets(&set_names)?;
                 self.result
-                    .start_element(name, &source_namespaces, Vec::new(), true)?;
+                    .start_element(name, &source_namespaces, set_attributes, true)?;
                 let result = self.with_child_scope(children);
                 self.result.end_element()?;
                 result
@@ -633,14 +796,14 @@ impl<'a> TransformContext<'a> {
             if let Some(RuntimeValue::ResultTreeFragment { document, .. }) =
                 self.runtime_value(&name)
             {
-                let document = document.clone();
+                let document = (*document).clone();
                 return self.result.copy_node(&document, document.root());
             }
         }
         match self.evaluate(expression, namespaces)? {
             Value::NodeSet(nodes) => {
                 for node in nodes {
-                    let document = self.document_for(node)?.clone();
+                    let document = (*self.document_for(node)?).clone();
                     self.result.copy_node(&document, node.node)?;
                 }
                 Ok(())
@@ -658,11 +821,97 @@ impl<'a> TransformContext<'a> {
         let raw_name = self.avt_attribute(attributes, "name", namespaces)?;
         let namespace = self.optional_avt_attribute(attributes, "namespace", namespaces)?;
         let name = construct_name(&raw_name, namespace.as_deref(), namespaces, "xsl:element")?;
+        let set_names = self.attribute_set_names(attributes, namespaces)?;
+        let set_attributes = self.collect_attribute_sets(&set_names)?;
         self.result
-            .start_element(name, namespaces, Vec::new(), false)?;
+            .start_element(name, namespaces, set_attributes, false)?;
         let result = self.with_child_scope(children);
         self.result.end_element()?;
         result
+    }
+
+    fn attribute_set_names(
+        &self,
+        attributes: &[CompiledAttribute],
+        namespaces: &HashMap<String, String>,
+    ) -> Result<Vec<ExpandedQName>, XsltError> {
+        literal_attribute(attributes, "use-attribute-sets")
+            .unwrap_or_default()
+            .split([' ', '\t', '\r', '\n'])
+            .filter(|token| !token.is_empty())
+            .map(|token| resolve_qname(token, namespaces, "use-attribute-sets"))
+            .collect()
+    }
+
+    fn collect_attribute_sets(
+        &mut self,
+        names: &[ExpandedQName],
+    ) -> Result<Vec<(ExpandedQName, String)>, XsltError> {
+        let mut attributes = Vec::new();
+        let mut active = Vec::new();
+        for name in names {
+            self.append_attribute_set(name, &mut active, &mut attributes)?;
+        }
+        Ok(attributes)
+    }
+
+    fn append_attribute_set(
+        &mut self,
+        name: &ExpandedQName,
+        active: &mut Vec<ExpandedQName>,
+        output: &mut Vec<(ExpandedQName, String)>,
+    ) -> Result<(), XsltError> {
+        if active.contains(name) {
+            return Err(XsltError::Runtime(format!(
+                "circular xsl:attribute-set reference involving `{}`",
+                name.local
+            )));
+        }
+        let matching = self
+            .stylesheet
+            .attribute_sets
+            .iter()
+            .filter(|set| &set.name == name)
+            .cloned()
+            .collect::<Vec<AttributeSetDefinition>>();
+        if matching.is_empty() {
+            return Err(XsltError::Runtime(format!(
+                "xsl:attribute-set `{}` was not found",
+                name.local
+            )));
+        }
+        active.push(name.clone());
+        for set in matching {
+            for dependency in &set.uses {
+                self.append_attribute_set(dependency, active, output)?;
+            }
+            for node in &set.body {
+                let TemplateNode::Instruction {
+                    local_name,
+                    namespaces,
+                    attributes,
+                    children,
+                } = node
+                else {
+                    continue;
+                };
+                if local_name != "attribute" {
+                    continue;
+                }
+                let raw_name = self.avt_attribute(attributes, "name", namespaces)?;
+                let namespace = self.optional_avt_attribute(attributes, "namespace", namespaces)?;
+                let expanded =
+                    construct_name(&raw_name, namespace.as_deref(), namespaces, "xsl:attribute")?;
+                let previous_scope_count = self.scopes.len();
+                self.scopes.push(HashMap::new());
+                let fragment = self.capture_fragment(children);
+                self.scopes.truncate(previous_scope_count);
+                let value = fragment?.string_value(NodeId::ROOT);
+                output.push((expanded, value));
+            }
+        }
+        active.pop();
+        Ok(())
     }
 
     fn instruction_attribute(
@@ -738,6 +987,155 @@ impl<'a> TransformContext<'a> {
             // is no logging sink in this API, but instantiate its content so
             // expression and instruction errors are still observed.
             Ok(())
+        }
+    }
+
+    fn instruction_number(
+        &mut self,
+        namespaces: &HashMap<String, String>,
+        attributes: &[CompiledAttribute],
+    ) -> Result<(), XsltError> {
+        let format = self
+            .optional_avt_attribute(attributes, "format", namespaces)?
+            .unwrap_or_else(|| "1".to_owned());
+        if let Some(letter_value) =
+            self.optional_avt_attribute(attributes, "letter-value", namespaces)?
+        {
+            if !letter_value.is_empty()
+                && !matches!(letter_value.as_str(), "alphabetic" | "traditional")
+            {
+                return Err(XsltError::Runtime(format!(
+                    "invalid xsl:number letter-value `{letter_value}`"
+                )));
+            }
+        }
+        let _lang = self.optional_avt_attribute(attributes, "lang", namespaces)?;
+        let grouping_separator = self
+            .optional_avt_attribute(attributes, "grouping-separator", namespaces)?
+            .map(|value| {
+                let mut chars = value.chars();
+                let character = chars.next().ok_or_else(|| {
+                    XsltError::Runtime(
+                        "xsl:number grouping-separator must contain one character".to_owned(),
+                    )
+                })?;
+                if chars.next().is_some() {
+                    return Err(XsltError::Runtime(
+                        "xsl:number grouping-separator must contain one character".to_owned(),
+                    ));
+                }
+                Ok(character)
+            })
+            .transpose()?;
+        let grouping_size = self
+            .optional_avt_attribute(attributes, "grouping-size", namespaces)?
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|size| *size > 0)
+                    .ok_or_else(|| {
+                        XsltError::Runtime(format!("invalid xsl:number grouping-size `{value}`"))
+                    })
+            })
+            .transpose()?;
+        let numbers = if let Some(expression) = expression_attribute(attributes, "value") {
+            let value = self
+                .evaluate(expression, namespaces)?
+                .to_number(&self.documents);
+            vec![if value.is_finite() {
+                (value + 0.5).floor()
+            } else {
+                value
+            }]
+        } else {
+            self.numbering_sequence(attributes)?
+        };
+        let output = format_numbers(&numbers, &format, grouping_separator, grouping_size);
+        self.result.text(&output, false)
+    }
+
+    fn numbering_sequence(&self, attributes: &[CompiledAttribute]) -> Result<Vec<f64>, XsltError> {
+        let level = literal_attribute(attributes, "level").unwrap_or_else(|| "single".to_owned());
+        if !matches!(level.as_str(), "single" | "multiple" | "any") {
+            return Err(XsltError::Runtime(format!(
+                "invalid xsl:number level `{level}`"
+            )));
+        }
+        let count_pattern = pattern_attribute(attributes, "count");
+        let from_pattern = pattern_attribute(attributes, "from");
+        let node = self.focus.node;
+        let document = self.document_for(node)?;
+        match level.as_str() {
+            "single" => {
+                let mut candidate = Some(node.node);
+                while let Some(current) = candidate {
+                    if pattern_matches(from_pattern, document, current)? {
+                        return Ok(Vec::new());
+                    }
+                    if count_matches(count_pattern, document, current, node.node)? {
+                        return Ok(vec![
+                            sibling_number(document, current, count_pattern, node.node)? as f64,
+                        ]);
+                    }
+                    candidate = document.parent(current);
+                }
+                Ok(Vec::new())
+            }
+            "multiple" => {
+                let mut candidates = Vec::new();
+                let mut current = Some(node.node);
+                while let Some(candidate) = current {
+                    if pattern_matches(from_pattern, document, candidate)? {
+                        break;
+                    }
+                    if count_matches(count_pattern, document, candidate, node.node)? {
+                        candidates.push(candidate);
+                    }
+                    current = document.parent(candidate);
+                }
+                candidates.reverse();
+                candidates
+                    .into_iter()
+                    .map(|candidate| {
+                        sibling_number(document, candidate, count_pattern, node.node)
+                            .map(|number| number as f64)
+                    })
+                    .collect()
+            }
+            "any" => {
+                let mut nodes = Vec::new();
+                for candidate in document.all_nodes() {
+                    if candidate > node.node {
+                        break;
+                    }
+                    nodes.push(candidate);
+                }
+                let start = if let Some(from_pattern) = from_pattern {
+                    let mut boundary = None;
+                    for (index, candidate) in nodes.iter().enumerate().rev() {
+                        if from_pattern.matches(document, *candidate)? {
+                            boundary = Some(index + 1);
+                            break;
+                        }
+                    }
+                    boundary.unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut number = 0usize;
+                for candidate in nodes.into_iter().skip(start) {
+                    if count_matches(count_pattern, document, candidate, node.node)? {
+                        number = number.saturating_add(1);
+                    }
+                }
+                Ok(if number == 0 {
+                    Vec::new()
+                } else {
+                    vec![number as f64]
+                })
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -906,7 +1304,13 @@ impl<'a> TransformContext<'a> {
             scopes: &self.scopes,
             globals: &self.global_values,
         };
-        let functions = XsltFunctions::new(self.current_node, namespaces);
+        let functions = XsltFunctions::new(
+            self.current_node,
+            namespaces,
+            &self.stylesheet.keys,
+            &self.key_cache,
+            &self.stylesheet.decimal_formats,
+        );
         let focus = self.focus.clone();
         let context = Context::with_documents(&self.documents, focus.node)
             .with_position(focus.position, focus.size)
@@ -915,6 +1319,134 @@ impl<'a> TransformContext<'a> {
             .with_functions(&functions)
             .with_limits(EvalLimits::secure_defaults());
         expression.evaluate(&context)
+    }
+
+    /// Applies the leading `xsl:sort` children to a selected node list.
+    /// Sort attributes are AVTs and are evaluated once against the caller's
+    /// focus. Each select expression is then evaluated once for every node
+    /// using that node's original position and size; `sort_by` is stable.
+    fn sort_nodes(
+        &mut self,
+        nodes: &mut Vec<NodeRef>,
+        children: &[TemplateNode],
+    ) -> Result<(), XsltError> {
+        let sort_nodes = children
+            .iter()
+            .filter_map(|child| match child {
+                TemplateNode::Instruction {
+                    local_name,
+                    namespaces,
+                    attributes,
+                    ..
+                } if local_name == "sort" => Some((namespaces.clone(), attributes.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if sort_nodes.is_empty() {
+            return Ok(());
+        }
+
+        let mut settings = Vec::with_capacity(sort_nodes.len());
+        let mut expressions = Vec::with_capacity(sort_nodes.len());
+        for (namespaces, attributes) in &sort_nodes {
+            let data_type =
+                match self.optional_avt_attribute(attributes, "data-type", namespaces)? {
+                    Some(value) if value == "number" => SortDataType::Number,
+                    _ => SortDataType::Text,
+                };
+            let order = match self
+                .optional_avt_attribute(attributes, "order", namespaces)?
+                .as_deref()
+            {
+                None | Some("ascending") => SortOrder::Ascending,
+                Some("descending") => SortOrder::Descending,
+                Some(value) => {
+                    return Err(XsltError::Runtime(format!(
+                        "invalid xsl:sort order `{value}`"
+                    )))
+                }
+            };
+            let case_order = match self
+                .optional_avt_attribute(attributes, "case-order", namespaces)?
+                .as_deref()
+            {
+                None => None,
+                Some("upper-first") => Some(CaseOrder::UpperFirst),
+                Some("lower-first") => Some(CaseOrder::LowerFirst),
+                Some(value) => {
+                    return Err(XsltError::Runtime(format!(
+                        "invalid xsl:sort case-order `{value}`"
+                    )))
+                }
+            };
+            // `lang` is deliberately evaluated here too: it can contain an
+            // AVT and therefore has runtime errors even when collation falls
+            // back to the processor's default Unicode comparison.
+            let _lang = self.optional_avt_attribute(attributes, "lang", namespaces)?;
+            settings.push(SortSettings {
+                data_type,
+                order,
+                case_order,
+            });
+            expressions.push(expression_attribute(attributes, "select").cloned());
+        }
+        if nodes.len() < 2 {
+            if let Some(node) = nodes.first().copied() {
+                let old_focus = self.focus.clone();
+                let old_current = self.current_node;
+                let key_result = (|| {
+                    for ((namespace, _), expression) in sort_nodes.iter().zip(&expressions) {
+                        self.focus.node = node;
+                        self.focus.position = 1;
+                        self.focus.size = 1;
+                        self.current_node = node;
+                        if let Some(expression) = expression {
+                            let _ = self.evaluate(expression, namespace)?;
+                        }
+                    }
+                    Ok::<_, XsltError>(())
+                })();
+                self.focus = old_focus;
+                self.current_node = old_current;
+                key_result?;
+            }
+            return Ok(());
+        }
+
+        let original_focus = self.focus.clone();
+        let original_current = self.current_node;
+        let size = nodes.len();
+        let rows = (|| {
+            let mut rows = Vec::with_capacity(size);
+            for (index, node) in nodes.iter().copied().enumerate() {
+                self.focus.node = node;
+                self.focus.position = index + 1;
+                self.focus.size = size;
+                self.current_node = node;
+                let mut values = Vec::with_capacity(expressions.len());
+                for (key_index, ((namespace, _), expression)) in
+                    sort_nodes.iter().zip(&expressions).enumerate()
+                {
+                    let value = match expression {
+                        Some(expression) => self.evaluate(expression, namespace)?,
+                        None => Value::NodeSet(vec![node]),
+                    };
+                    values.push(match settings[key_index].data_type {
+                        SortDataType::Text => SortValue::Text(value.to_string(&self.documents)),
+                        SortDataType::Number => SortValue::Number(value.to_number(&self.documents)),
+                    });
+                }
+                rows.push((node, values));
+            }
+            Ok::<_, XsltError>(rows)
+        })();
+        self.focus = original_focus;
+        self.current_node = original_current;
+        let mut rows = rows?;
+        rows.sort_by(|left, right| compare_keys(&left.1, &right.1, &settings));
+        nodes.clear();
+        nodes.extend(rows.into_iter().map(|(node, _)| node));
+        Ok(())
     }
 
     fn ensure_global(&mut self, name: &ExpandedQName) -> Result<(), XsltError> {
@@ -971,6 +1503,77 @@ impl<'a> TransformContext<'a> {
     }
 }
 
+fn pattern_attribute<'a>(attributes: &'a [CompiledAttribute], name: &str) -> Option<&'a Pattern> {
+    attributes.iter().find_map(|attribute| {
+        if attribute.namespace.is_some() || attribute.local_name != name {
+            return None;
+        }
+        match &attribute.value {
+            CompiledAttributeValue::Pattern(pattern) => Some(pattern),
+            _ => None,
+        }
+    })
+}
+
+fn pattern_matches(
+    pattern: Option<&Pattern>,
+    document: &Document,
+    node: NodeId,
+) -> Result<bool, XsltError> {
+    pattern.map_or(Ok(false), |pattern| {
+        pattern.matches(document, node).map_err(Into::into)
+    })
+}
+
+fn count_matches(
+    pattern: Option<&Pattern>,
+    document: &Document,
+    candidate: NodeId,
+    context_node: NodeId,
+) -> Result<bool, XsltError> {
+    if let Some(pattern) = pattern {
+        return pattern.matches(document, candidate).map_err(Into::into);
+    }
+    let focus_kind = document.kind(context_node);
+    let candidate_kind = document.kind(candidate);
+    if focus_kind != candidate_kind {
+        return Ok(false);
+    }
+    match focus_kind {
+        NodeKind::Element | NodeKind::Attribute | NodeKind::ProcessingInstruction => Ok(document
+            .namespace_uri(context_node)
+            == document.namespace_uri(candidate)
+            && document.local_name(context_node) == document.local_name(candidate)),
+        _ => Ok(true),
+    }
+}
+
+fn sibling_number(
+    document: &Document,
+    candidate: NodeId,
+    pattern: Option<&Pattern>,
+    context_node: NodeId,
+) -> Result<usize, XsltError> {
+    let Some(parent) = document.parent(candidate) else {
+        return Ok(1);
+    };
+    let siblings = match document.kind(candidate) {
+        NodeKind::Attribute => document.attributes(parent).collect::<Vec<_>>(),
+        NodeKind::Namespace => document.namespaces(parent).collect::<Vec<_>>(),
+        _ => document.children(parent).collect::<Vec<_>>(),
+    };
+    let mut count = 0usize;
+    for sibling in siblings {
+        if sibling == candidate {
+            return Ok(count.saturating_add(1));
+        }
+        if count_matches(pattern, document, sibling, context_node)? {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(1)
+}
+
 struct RuntimeVariables<'a> {
     scopes: &'a [HashMap<ExpandedQName, RuntimeValue>],
     globals: &'a HashMap<ExpandedQName, RuntimeValue>,
@@ -996,6 +1599,189 @@ impl VariableResolver for RuntimeVariables<'_> {
                         key.namespace.as_deref() == name.namespace && key.local == name.local
                     })
                     .map(|(_, value)| value.xpath_value())
+            })
+    }
+}
+
+#[derive(Debug, Default)]
+struct KeyIndexCache {
+    indexes: HashMap<(DocId, ExpandedQName), HashMap<String, Vec<NodeId>>>,
+    building: HashSet<(DocId, ExpandedQName)>,
+}
+
+struct KeyFunction<'a> {
+    namespaces: &'a HashMap<String, String>,
+    definitions: &'a [KeyDefinition],
+    cache: &'a RefCell<KeyIndexCache>,
+}
+
+impl XPathFunction for KeyFunction<'_> {
+    fn arity(&self) -> Arity {
+        Arity::exactly(2)
+    }
+
+    fn call(&self, context: &Context<'_>, args: Vec<Value>) -> Result<Value, XPathError> {
+        let raw_name = args[0].to_string(context.documents());
+        let Ok(name) = parse_lexical_qname(&raw_name, self.namespaces) else {
+            return Ok(Value::NodeSet(Vec::new()));
+        };
+        if !self
+            .definitions
+            .iter()
+            .any(|definition| definition.name == name)
+        {
+            return Ok(Value::NodeSet(Vec::new()));
+        }
+        let key = (context.node().doc, name.clone());
+        let cached = self.cache.borrow().indexes.get(&key).cloned();
+        let index = if let Some(index) = cached {
+            index
+        } else {
+            {
+                let mut cache = self.cache.borrow_mut();
+                if !cache.building.insert(key.clone()) {
+                    return Err(XPathError::UnknownFunction {
+                        name: "recursive xsl:key definition".to_owned(),
+                    });
+                }
+            }
+            let built = (|| {
+                let document = context.document();
+                let mut index: HashMap<String, Vec<NodeId>> = HashMap::new();
+                let mut indexed_nodes = 0usize;
+                let mut indexed_pairs = 0usize;
+                for node in document.all_nodes() {
+                    let mut values_for_node = HashSet::new();
+                    for definition in self.definitions.iter().filter(|entry| entry.name == name) {
+                        context.charge(1)?;
+                        let mut namespaces = Namespaces::new();
+                        for (prefix, uri) in &definition.namespaces {
+                            if !prefix.is_empty() {
+                                namespaces.insert(prefix, uri);
+                            }
+                        }
+                        if !definition.pattern.matches(document, node).map_err(|_| {
+                            XPathError::UnknownFunction {
+                                name: "key() match pattern".to_owned(),
+                            }
+                        })? {
+                            continue;
+                        }
+                        let node_context = context
+                            .with_node(NodeRef::new(context.node().doc, node))
+                            .with_position(1, 1)
+                            .with_namespaces(&namespaces);
+                        let value =
+                            definition
+                                .use_expression
+                                .evaluate(&node_context)
+                                .map_err(|_| XPathError::UnknownFunction {
+                                    name: "xsl:key use expression".to_owned(),
+                                })?;
+                        let values = match value {
+                            Value::NodeSet(nodes) => nodes
+                                .into_iter()
+                                .map(|node| {
+                                    Value::NodeSet(vec![node]).to_string(context.documents())
+                                })
+                                .collect::<Vec<_>>(),
+                            value => vec![value.to_string(context.documents())],
+                        };
+                        values_for_node.extend(values);
+                    }
+                    if !values_for_node.is_empty() {
+                        indexed_nodes = indexed_nodes.saturating_add(1);
+                        indexed_pairs = indexed_pairs.saturating_add(values_for_node.len());
+                        if indexed_nodes > context.limits().max_node_set_size
+                            || indexed_pairs > context.limits().max_node_set_size
+                        {
+                            return Err(XPathError::EvalLimitExceeded {
+                                what: "key index nodes",
+                                max: context.limits().max_node_set_size as u64,
+                            });
+                        }
+                        for value in values_for_node {
+                            index.entry(value).or_default().push(node);
+                        }
+                    }
+                }
+                Ok::<_, XPathError>(index)
+            })();
+            let mut cache = self.cache.borrow_mut();
+            cache.building.remove(&key);
+            let index = built?;
+            cache.indexes.insert(key.clone(), index.clone());
+            index
+        };
+
+        let search_values = match &args[1] {
+            Value::NodeSet(nodes) => nodes
+                .iter()
+                .map(|&node| Value::NodeSet(vec![node]).to_string(context.documents()))
+                .collect::<Vec<_>>(),
+            value => vec![value.to_string(context.documents())],
+        };
+        let mut results = HashSet::new();
+        for value in search_values {
+            if let Some(nodes) = index.get(&value) {
+                results.extend(
+                    nodes
+                        .iter()
+                        .copied()
+                        .map(|node| NodeRef::new(context.node().doc, node)),
+                );
+                if results.len() > context.limits().max_node_set_size {
+                    return Err(XPathError::EvalLimitExceeded {
+                        what: "key() result nodes",
+                        max: context.limits().max_node_set_size as u64,
+                    });
+                }
+            }
+        }
+        Ok(Value::node_set(results.into_iter().collect()))
+    }
+}
+
+struct FormatNumberFunction<'a> {
+    namespaces: &'a HashMap<String, String>,
+    decimal_formats: &'a [DecimalFormat],
+}
+
+impl XPathFunction for FormatNumberFunction<'_> {
+    fn arity(&self) -> Arity {
+        Arity::between(2, 3)
+    }
+
+    fn call(&self, context: &Context<'_>, args: Vec<Value>) -> Result<Value, XPathError> {
+        let number = args[0].to_number(context.documents());
+        let pattern = args[1].to_string(context.documents());
+        let name = if let Some(value) = args.get(2) {
+            let value = value.to_string(context.documents());
+            Some(parse_lexical_qname(&value, self.namespaces).map_err(|_| {
+                XPathError::UnknownFunction {
+                    name: "format-number decimal format QName".to_owned(),
+                }
+            })?)
+        } else {
+            None
+        };
+        let format = match name {
+            Some(name) => self
+                .decimal_formats
+                .iter()
+                .find(|format| format.name.as_ref() == Some(&name)),
+            None => self
+                .decimal_formats
+                .iter()
+                .find(|format| format.name.is_none()),
+        }
+        .ok_or_else(|| XPathError::UnknownFunction {
+            name: "format-number decimal format".to_owned(),
+        })?;
+        format_decimal_number(number, &pattern, format)
+            .map(Value::String)
+            .map_err(|_| XPathError::UnknownFunction {
+                name: "format-number pattern".to_owned(),
             })
     }
 }
@@ -1060,6 +1846,8 @@ impl XPathFunction for RuntimeFunction<'_> {
                                     | "system-property"
                                     | "function-available"
                                     | "element-available"
+                                    | "key"
+                                    | "format-number"
                             ))
                 });
                 Ok(Value::Boolean(available))
@@ -1081,10 +1869,18 @@ struct XsltFunctions<'a> {
     system_property: RuntimeFunction<'a>,
     function_available: RuntimeFunction<'a>,
     element_available: RuntimeFunction<'a>,
+    key: KeyFunction<'a>,
+    format_number: FormatNumberFunction<'a>,
 }
 
 impl<'a> XsltFunctions<'a> {
-    fn new(current_node: NodeRef, namespaces: &'a HashMap<String, String>) -> Self {
+    fn new(
+        current_node: NodeRef,
+        namespaces: &'a HashMap<String, String>,
+        keys: &'a [KeyDefinition],
+        key_cache: &'a RefCell<KeyIndexCache>,
+        decimal_formats: &'a [DecimalFormat],
+    ) -> Self {
         let function = |kind| RuntimeFunction {
             kind,
             current_node,
@@ -1095,6 +1891,15 @@ impl<'a> XsltFunctions<'a> {
             system_property: function(RuntimeFunctionKind::SystemProperty),
             function_available: function(RuntimeFunctionKind::FunctionAvailable),
             element_available: function(RuntimeFunctionKind::ElementAvailable),
+            key: KeyFunction {
+                namespaces,
+                definitions: keys,
+                cache: key_cache,
+            },
+            format_number: FormatNumberFunction {
+                namespaces,
+                decimal_formats,
+            },
         }
     }
 }
@@ -1109,6 +1914,8 @@ impl FunctionResolver for XsltFunctions<'_> {
             "system-property" => Some(&self.system_property),
             "function-available" => Some(&self.function_available),
             "element-available" => Some(&self.element_available),
+            "key" => Some(&self.key),
+            "format-number" => Some(&self.format_number),
             _ => CoreFunctions::find(name),
         }
     }

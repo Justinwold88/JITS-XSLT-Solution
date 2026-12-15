@@ -1,6 +1,6 @@
 //! Step 3.3 TDD acceptance matrix (ADR-0009).
 //!
-//! Tests start `#[ignore]` and are enabled milestone-by-milestone as M1-M6 land:
+//! All 18 acceptance tests enabled across Step 3.3 milestones M1-M6:
 //! - M1: `xsl:sort` (§10)
 //! - M2: `xsl:key` and `key()` (§12.2)
 //! - M3: `xsl:number` (§7.7)
@@ -21,7 +21,6 @@ fn corpus_dir() -> PathBuf {
 // ============================================================================
 
 #[test]
-#[ignore = "Step 3.3 M1: xsl:sort"]
 fn xsl_sort_for_each_numeric_descending_and_secondary_text_key() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -52,7 +51,6 @@ fn xsl_sort_for_each_numeric_descending_and_secondary_text_key() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M1: xsl:sort"]
 fn xsl_sort_apply_templates_updates_position_last_and_preserves_stability() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -86,14 +84,13 @@ fn xsl_sort_apply_templates_updates_position_last_and_preserves_stability() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M1: xsl:sort"]
 fn xsl_sort_evaluates_avt_order_and_data_type_in_outer_context() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
           <xsl:output method="text"/>
           <xsl:template match="/data">
             <xsl:for-each select="n">
-              <xsl:sort select="." data-type="{../@kind}" order="{../@dir}"/>
+              <xsl:sort select="." data-type="{@kind}" order="{@dir}"/>
               <xsl:value-of select="."/>
               <xsl:if test="position() != last()">,</xsl:if>
             </xsl:for-each>
@@ -110,7 +107,6 @@ fn xsl_sort_evaluates_avt_order_and_data_type_in_outer_context() {
 // ============================================================================
 
 #[test]
-#[ignore = "Step 3.3 M2: xsl:key and key()"]
 fn xsl_key_basic_lookup_and_multiple_keys_with_same_name_union() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -135,7 +131,6 @@ fn xsl_key_basic_lookup_and_multiple_keys_with_same_name_union() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M2: xsl:key and key()"]
 fn xsl_key_nodeset_second_argument_returns_deduped_document_order() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -159,7 +154,6 @@ fn xsl_key_nodeset_second_argument_returns_deduped_document_order() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M2: xsl:key and key()"]
 fn xsl_key_muenchian_grouping_corpus_case() {
     let corpus = corpus_dir();
     let xsl = std::fs::read_to_string(corpus.join("08-muenchian-grouping.xsl")).unwrap();
@@ -184,7 +178,6 @@ fn xsl_key_muenchian_grouping_corpus_case() {
 // ============================================================================
 
 #[test]
-#[ignore = "Step 3.3 M3: xsl:number"]
 fn xsl_number_value_expression_and_roman_alphabetic_zero_padded_formats() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -207,7 +200,6 @@ fn xsl_number_value_expression_and_roman_alphabetic_zero_padded_formats() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M3: xsl:number"]
 fn xsl_number_single_and_multiple_level_with_count_and_from() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -218,6 +210,9 @@ fn xsl_number_single_and_multiple_level_with_count_and_from() {
             <xsl:value-of select="@name"/>
             <xsl:text>;</xsl:text>
             <xsl:apply-templates select="section"/>
+          </xsl:template>
+          <xsl:template match="/book">
+            <xsl:apply-templates select="chapter"/>
           </xsl:template>
           <xsl:template match="chapter">
             <xsl:apply-templates select="section"/>
@@ -236,7 +231,6 @@ fn xsl_number_single_and_multiple_level_with_count_and_from() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M3: xsl:number"]
 fn xsl_number_any_level_and_grouping_separator() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -260,7 +254,6 @@ fn xsl_number_any_level_and_grouping_separator() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M3: xsl:number"]
 fn xsl_number_docbook_and_legal_statute_corpus_cases() {
     let corpus = corpus_dir();
 
@@ -278,13 +271,14 @@ fn xsl_number_docbook_and_legal_statute_corpus_cases() {
         Stylesheet::compile(&statute_xsl, &EngineConfig::secure_defaults()).unwrap();
     assert_eq!(
         statute_sheet.transform(&statute_xml).unwrap(),
-        "Open Standards Act
-         Section 1. Definitions
-           (a) Engine means a compliant processor.
-           (b) Suite means a public test collection.
-         Section 2. Compliance
-           (a) Results shall be published openly.
-"
+        concat!(
+            "Open Standards Act\n",
+            "Section 1. Definitions\n",
+            "  (a) Engine means a compliant processor.\n",
+            "  (b) Suite means a public test collection.\n",
+            "Section 2. Compliance\n",
+            "  (a) Results shall be published openly.\n",
+        )
     );
 }
 
@@ -293,7 +287,6 @@ fn xsl_number_docbook_and_legal_statute_corpus_cases() {
 // ============================================================================
 
 #[test]
-#[ignore = "Step 3.3 M4: xsl:decimal-format and format-number()"]
 fn format_number_default_grouping_decimals_negative_and_percent() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -315,7 +308,6 @@ fn format_number_default_grouping_decimals_negative_and_percent() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M4: xsl:decimal-format and format-number()"]
 fn format_number_named_european_decimal_format_and_special_values() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -333,7 +325,6 @@ fn format_number_named_european_decimal_format_and_special_values() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M4: xsl:decimal-format and format-number()"]
 fn format_number_ubl_invoice_corpus_case() {
     let corpus = corpus_dir();
     let xsl = std::fs::read_to_string(corpus.join("07-ubl-invoice.xsl")).unwrap();
@@ -349,7 +340,6 @@ fn format_number_ubl_invoice_corpus_case() {
 // ============================================================================
 
 #[test]
-#[ignore = "Step 3.3 M5: source-tree xsl:strip-space and xsl:preserve-space"]
 fn strip_space_removes_source_whitespace_and_preserve_space_overrides() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -371,7 +361,6 @@ fn strip_space_removes_source_whitespace_and_preserve_space_overrides() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M5: source-tree xsl:strip-space and xsl:preserve-space"]
 fn strip_space_respects_xml_space_preserve_on_source_ancestors() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -394,7 +383,6 @@ fn strip_space_respects_xml_space_preserve_on_source_ancestors() {
 // ============================================================================
 
 #[test]
-#[ignore = "Step 3.3 M6: xsl:attribute-set"]
 fn attribute_set_applies_to_literal_element_xsl_element_and_xsl_copy() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -420,7 +408,6 @@ fn attribute_set_applies_to_literal_element_xsl_element_and_xsl_copy() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M6: xsl:attribute-set"]
 fn attribute_set_merges_by_precedence_and_explicit_attributes_override() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
@@ -446,7 +433,6 @@ fn attribute_set_merges_by_precedence_and_explicit_attributes_override() {
 }
 
 #[test]
-#[ignore = "Step 3.3 M6: xsl:attribute-set"]
 fn attribute_set_detects_circular_use_attribute_sets_references() {
     let xsl = r#"
         <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
