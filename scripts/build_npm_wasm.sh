@@ -30,7 +30,10 @@ fi
 
 WASM_FILE="${OUT_DIR}/jits_xslt_wasm_bg.wasm"
 if command -v wasm-opt >/dev/null 2>&1 && [[ -f "${WASM_FILE}" ]]; then
-  wasm-opt -Oz --strip-debug "${WASM_FILE}" -o "${WASM_FILE}"
+  wasm-opt -Oz --strip-debug \
+    --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+    "${WASM_FILE}" -o "${WASM_FILE}" \
+    || echo "wasm-opt skipped; using wasm-release output"
 fi
 
 echo "Built jits-xslt-wasm npm bundle into ${OUT_DIR}"

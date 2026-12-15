@@ -31,10 +31,10 @@ wasm-bindgen = "0.2"
 xml = "1.4"
 
 # Size-optimized profile for WebAssembly targets; keeps native `release` at full speed.
+# Avoid `strip = true` here so wasm-bindgen can read the `target_features` custom section.
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
