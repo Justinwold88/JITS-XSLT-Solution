@@ -1,0 +1,40 @@
+name: JITS XSLT Static Security Scan (SARIF)
+description: Scan XML and XSLT files for XXE, entity bombs, external fetches, unescaped XSS, and legacy script extensions.
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  paths:
+    description: Space-separated file or directory paths to scan
+    required: false
+    default: "."
+  sarif-file:
+    description: Output path for the generated SARIF 2.1.0 report
+    required: false
+    default: "jits-xslt-scan.sarif"
+  fail-on:
+    description: Severity threshold that fails the step (none, error, warning, note)
+    required: false
+    default: "none"
+
+outputs:
+  sarif-file:
+    description: Path to the generated SARIF 2.1.0 file
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build jits-xslt CLI
+      shell: bash
+      run: cargo build --release -p jits-xslt-cli --manifest-path "${{ github.action_path }}/../../../Cargo.toml"
+
+    - name: Run jits-xslt scan
+      shell: bash
+      run: |
+        "${{ github.action_path }}/../../../target/release/jits-xslt" scan \
+          --format sarif \
+          --fail-on "${{ inputs.fail-on }}" \
+          -o "${{ inputs.sarif-file }}" \
+          ${{ inputs.paths }}
