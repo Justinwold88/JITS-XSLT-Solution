@@ -348,24 +348,26 @@ impl<'a> TransformContext<'a> {
             "call-template" => self.instruction_call_template(namespaces, attributes, children),
             "text" => self.instruction_text(attributes, children),
             "value-of" => self.instruction_value_of(namespaces, attributes),
+            "if" => self.instruction_if(namespaces, attributes, children),
+            "choose" => self.instruction_choose(children),
+            "for-each" => self.instruction_for_each(namespaces, attributes, children),
+            "copy" => self.instruction_copy(namespaces, children),
+            "copy-of" => self.instruction_copy_of(namespaces, attributes),
+            "element" => self.instruction_element(namespaces, attributes, children),
+            "attribute" => self.instruction_attribute(namespaces, attributes, children),
+            "comment" => self.instruction_comment(children),
+            "processing-instruction" => {
+                self.instruction_processing_instruction(namespaces, attributes, children)
+            }
+            "variable" => self.instruction_variable(namespaces, attributes, children),
             "param" => {
                 let name = self.instruction_qname(attributes, namespaces, "name")?;
                 let value = self.evaluate_binding(attributes, children, namespaces)?;
                 self.bind_local(name, value);
                 Ok(())
             }
+            "message" => self.instruction_message(attributes, children),
             "sort" => Ok(()),
-            "if"
-            | "choose"
-            | "for-each"
-            | "copy"
-            | "copy-of"
-            | "element"
-            | "attribute"
-            | "comment"
-            | "processing-instruction"
-            | "variable"
-            | "message" => Err(XsltError::NotImplemented),
             _ => Err(XsltError::Runtime(format!(
                 "instruction xsl:{local_name} is not implemented"
             ))),
@@ -1422,6 +1424,65 @@ mod tests {
         assert!(matches!(
             build_result_tree(&sheet, "<root/>", &cfg),
             Err(XsltError::RecursionLimitExceeded(12))
+        ));
+    }
+
+    #[test]
+    fn current_function_and_variables_and_cycles_work() {
+        let xsl = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+            <xsl:variable name='a' select='concat($b, \"!\")'/>\
+            <xsl:variable name='b' select=\"'ok'\"/>\
+            <xsl:template match='/doc'>\
+                <xsl:value-of select='$a'/>|\
+                <xsl:for-each select='refs/ref'>\
+                    <xsl:value-of select='/doc/items/item[@id = current()/@target]'/>;\
+                </xsl:for-each>\
+                <xsl:if test='true()'>\
+                    <xsl:variable name='b' select=\"'local'\"/>\
+                    <xsl:value-of select='$b'/>\
+                </xsl:if>|\
+                <xsl:value-of select='$b'/>\
+            </xsl:template>\
+        </xsl:stylesheet>";
+        let xml = "<doc><items><item id='a'>Alpha</item><item id='b'>Beta</item></items><refs><ref target='b'/><ref target='a'/></refs></doc>";
+        assert_eq!(eval_text(xsl, xml), "ok!|Beta;Alpha;local|ok");
+
+        let cyclic =
+            "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+            <xsl:variable name='a' select='$b'/>\
+            <xsl:variable name='b' select='$a'/>\
+            <xsl:template match='/'><xsl:value-of select='$a'/></xsl:template>\
+        </xsl:stylesheet>";
+        let cfg = EngineConfig::secure_defaults();
+        let sheet = Stylesheet::compile(cyclic, &cfg).unwrap();
+        assert!(matches!(
+            build_result_tree(&sheet, "<root/>", &cfg),
+            Err(XsltError::Runtime(_))
+        ));
+    }
+
+    #[test]
+    fn fallbacks_messages_and_xslt_functions_work() {
+        let xsl = "<xsl:stylesheet version='1.1' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+            <xsl:template match='/'>\
+                <xsl:if test='false()'><xsl:value-of select='['/></xsl:if>\
+                <xsl:future><xsl:fallback>A</xsl:fallback><xsl:fallback>B</xsl:fallback></xsl:future>|\
+                <xsl:value-of select=\"system-property('xsl:vendor')\"/>|\
+                <xsl:value-of select=\"function-available('current')\"/>|\
+                <xsl:value-of select=\"element-available('xsl:choose')\"/>\
+            </xsl:template>\
+        </xsl:stylesheet>";
+        assert_eq!(eval_text(xsl, "<root/>"), "AB|JITS-XSLT-Solution|true|true");
+
+        let term =
+            "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+            <xsl:template match='/'><xsl:message terminate='yes'>stop</xsl:message></xsl:template>\
+        </xsl:stylesheet>";
+        let cfg = EngineConfig::secure_defaults();
+        let sheet = Stylesheet::compile(term, &cfg).unwrap();
+        assert!(matches!(
+            build_result_tree(&sheet, "<root/>", &cfg),
+            Err(XsltError::Terminated(msg)) if msg == "stop"
         ));
     }
 }
