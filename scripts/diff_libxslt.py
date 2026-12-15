@@ -10,8 +10,10 @@ non-exact matches are evaluated with strict, method-aware canonicalization:
 * ``method="xml"`` (default): XML Canonicalization (C14N, ``strip_text=False``)
   after stripping only a leading UTF-8 BOM and optional ``<?xml ...?>`` prolog.
 * ``method="html"`` (explicit or ``<html>`` root): HTML token-stream comparison
-  that normalizes tag/attribute case, attribute order, void-element closing, and
-  inter-element newline indentation outside ``<pre>``/``<script>``/``<style>``/
+  that normalizes tag/attribute case, attribute order, void-element closing,
+  equivalent HTML charset ``<meta>`` forms (HTML5 ``<meta charset="...">`` vs.
+  XSLT 1.0 §16.2 ``<meta http-equiv="Content-Type" content="text/html; charset=...">``),
+  and inter-element newline indentation outside ``<pre>``/``<script>``/``<style>``/
   ``<textarea>`` while preserving all element structure, attributes, and text.
 """
 
@@ -31,6 +33,10 @@ from pathlib import Path
 
 XSLT_NS = "http://www.w3.org/1999/XSL/Transform"
 _XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^?]*\?>\s*")
+_META_CONTENT_TYPE_RE = re.compile(
+    r"^\s*text/html\s*;\s*charset\s*=\s*([^\s;]+)\s*$",
+    re.IGNORECASE,
+)
 _WRAPPER_OPEN = "<_jits_c14n_root_>"
 _WRAPPER_CLOSE = "</_jits_c14n_root_>"
 
@@ -102,6 +108,28 @@ def canonicalize_xml(text: str) -> str | None:
         return None
 
 
+def _normalize_html_attrs(name: str, attrs: list[tuple[str, str | None]]) -> tuple[tuple[str, str], ...]:
+    """Normalize HTML element attributes, unifying equivalent charset <meta> forms."""
+    norm = tuple(sorted((k.lower(), "" if v is None else v) for k, v in attrs))
+    if name != "meta":
+        return norm
+
+    # Newer libxslt releases emit HTML5 `<meta charset="UTF-8">`, whereas
+    # XSLT 1.0 §16.2 specifies `<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">`.
+    attr_map = dict(norm)
+    if len(attr_map) == 1 and "charset" in attr_map:
+        return (("charset", attr_map["charset"].strip().lower()),)
+    if (
+        len(attr_map) == 2
+        and attr_map.get("http-equiv", "").strip().lower() == "content-type"
+        and "content" in attr_map
+    ):
+        match = _META_CONTENT_TYPE_RE.match(attr_map["content"])
+        if match:
+            return (("charset", match.group(1).strip().lower()),)
+    return norm
+
+
 class _CanonicalHtmlParser(HTMLParser):
     """Canonical HTML token-stream extractor for XSLT 1.0 §16.2 comparison."""
 
@@ -112,14 +140,14 @@ class _CanonicalHtmlParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         name = tag.lower()
-        norm_attrs = tuple(sorted((k.lower(), "" if v is None else v) for k, v in attrs))
+        norm_attrs = _normalize_html_attrs(name, attrs)
         self.tokens.append(("start", name, norm_attrs))
         if name in _HTML_RAW_WHITESPACE_ELEMENTS:
             self._raw_ws_depth += 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         name = tag.lower()
-        norm_attrs = tuple(sorted((k.lower(), "" if v is None else v) for k, v in attrs))
+        norm_attrs = _normalize_html_attrs(name, attrs)
         self.tokens.append(("start", name, norm_attrs))
         if name not in _HTML_VOID_ELEMENTS:
             self.tokens.append(("end", name))

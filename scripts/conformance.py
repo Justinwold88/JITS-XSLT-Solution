@@ -36,6 +36,17 @@ _HTML_VOID_TAG_RE = re.compile(
 _WRAPPER_OPEN = "<_jits_c14n_root_>"
 _WRAPPER_CLOSE = "</_jits_c14n_root_>"
 
+_POST_10_FEATURES = frozenset(
+    {
+        "schema_aware",
+        "streaming",
+        "higher_order_functions",
+        "XSLT_3.0",
+        "XPath_3.1",
+        "dynamic_evaluation",
+    }
+)
+
 
 def _local_tag(tag: str) -> str:
     """Return the local name of an ElementTree tag."""
@@ -204,6 +215,15 @@ def evaluate_assertion(
                 last_reason = reason
         return False, last_reason
 
+    if tag == "not":
+        children = list(assertion)
+        if len(children) != 1:
+            return False, "invalid <not> assertion"
+        ok, reason = evaluate_assertion(children[0], returncode, stdout, stderr, test_set_dir)
+        if not ok and reason.startswith("unsupported "):
+            return False, reason
+        return (not ok, "" if not ok else "negated assertion unexpectedly passed")
+
     if tag in {"error", "assert-serialization-error"}:
         if returncode != 0 and not _is_unimplemented_stderr(stderr):
             return True, ""
@@ -251,7 +271,7 @@ def evaluate_assertion(
             return True, ""
         return False, "expected empty output"
 
-    if tag == "assert-serialization-matches":
+    if tag in {"assert-serialization-matches", "serialization-matches"}:
         pattern = assertion.text or ""
         flags = _regex_flags(assertion.attrib.get("flags", ""))
         try:
@@ -303,7 +323,13 @@ def evaluate_result(
 
 
 def is_xslt10_applicable(test_case: ET.Element, test_set: ET.Element) -> tuple[bool, str]:
-    """Return (applicable, skip_reason) based on W3C catalog <dependencies>."""
+    """Return (applicable, skip_reason) based on W3C catalog <dependencies>.
+
+    Per the W3C catalog schema, every <spec> dependency declared on either the
+    test-set or the test-case must be satisfied simultaneously (logical AND
+    across <spec> elements, logical OR across whitespace-separated tokens
+    within a single <spec value="...">).
+    """
     spec_values: list[str] = []
     for parent in (test_set, test_case):
         deps = parent.find("t:dependencies", W3C_NS)
@@ -316,24 +342,64 @@ def is_xslt10_applicable(test_case: ET.Element, test_set: ET.Element) -> tuple[b
         for feat in deps.findall("t:feature", W3C_NS):
             fname = feat.attrib.get("value", "")
             satisfied = feat.attrib.get("satisfied", "true")
-            if satisfied == "true" and fname in {
-                "schema_aware",
-                "streaming",
-                "higher_order_functions",
-                "XSLT_3.0",
-            }:
+            if satisfied == "true" and fname in _POST_10_FEATURES:
                 return False, f"optional/post-1.0 feature: {fname}"
 
     if not spec_values:
         return True, ""
 
-    # Applicable if any spec tag explicitly includes XSLT10 (e.g., XSLT10 or XSLT10+)
+    unsatisfied: list[str] = []
     for val in spec_values:
         tokens = val.split()
-        if any(tok.startswith("XSLT10") for tok in tokens):
-            return True, ""
+        if not any(tok.startswith("XSLT10") for tok in tokens):
+            unsatisfied.append(val)
 
-    return False, f"requires {', '.join(spec_values)}"
+    if unsatisfied:
+        return False, f"requires {', '.join(unsatisfied)}"
+
+    return True, ""
+
+
+def _parse_string_literal(expr: str) -> str | None:
+    """Return the unquoted value of a simple XPath string literal, or None."""
+    stripped = expr.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}:
+        inner = stripped[1:-1]
+        if stripped[0] not in inner:
+            return inner
+    return None
+
+
+def extract_string_params(
+    test_case: ET.Element,
+    envs: dict[str, ET.Element],
+) -> list[tuple[str, str]]:
+    """Extract simple string-literal <param> declarations for --stringparam."""
+    params: list[tuple[str, str]] = []
+    containers: list[ET.Element] = []
+
+    env_el = test_case.find("t:environment", W3C_NS)
+    if env_el is not None:
+        if "ref" in env_el.attrib:
+            ref_el = envs.get(env_el.attrib["ref"])
+            if ref_el is not None:
+                containers.append(ref_el)
+        containers.append(env_el)
+
+    test_el = test_case.find("t:test", W3C_NS)
+    if test_el is not None:
+        containers.append(test_el)
+
+    for container in containers:
+        for p in container.findall("t:param", W3C_NS):
+            name = p.attrib.get("name", "").strip()
+            select = p.attrib.get("select", "")
+            if not name or not select:
+                continue
+            literal = _parse_string_literal(select)
+            if literal is not None:
+                params.append((name, literal))
+    return params
 
 
 def resolve_environment(
@@ -441,9 +507,14 @@ def run_w3c_suite(
             tc_name = tc.attrib.get("name", "unnamed")
             result_el = tc.find("t:result", W3C_NS)
 
+            cmd = [str(engine_bin), "--allow-external-resources"]
+            for pname, pval in extract_string_params(tc, envs):
+                cmd.extend(["--stringparam", pname, pval])
+            cmd.extend([str(xsl_path), str(xml_path)])
+
             try:
                 proc = subprocess.run(
-                    [str(engine_bin), "--allow-external-resources", str(xsl_path), str(xml_path)],
+                    cmd,
                     capture_output=True,
                     text=True,
                     timeout=timeout_s,
