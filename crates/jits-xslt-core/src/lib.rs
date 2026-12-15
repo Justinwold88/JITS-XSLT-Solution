@@ -13,6 +13,7 @@ use jits_xslt_xpath::XPathError;
 mod avt;
 mod compile;
 mod pattern;
+mod result;
 mod uri;
 
 pub use avt::{parse_avt, AvtError, AvtPart};
