@@ -2,7 +2,7 @@
 name = "jits-xslt-py"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Justinwold88/JITS-XSLT-Solution"
 authors = ["Justin Wold <justin@justintimesoftware.solutions>"]
@@ -17,4 +17,4 @@ crate-type = ["cdylib", "rlib"]
 jits-xslt-core = { path = "../jits-xslt-core" }
 jits-xslt-tree = { path = "../jits-xslt-tree" }
 jits-xslt-xpath = { path = "../jits-xslt-xpath" }
-pyo3 = { version = "0.22", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }

@@ -4,8 +4,6 @@
 //! secure defaults (external resource loading disabled, bounded recursion and
 //! output limits) and GIL release during compilation and transformation.
 
-#![allow(clippy::useless_conversion, unexpected_cfgs)]
-
 use std::collections::HashMap;
 
 use jits_xslt_core::{
@@ -65,7 +63,7 @@ fn to_py_err(err: CoreError) -> PyErr {
 }
 
 /// A compiled XSLT 1.0 stylesheet that can be reused across many XML inputs.
-#[pyclass(name = "Stylesheet")]
+#[pyclass(frozen, name = "Stylesheet")]
 struct PyStylesheet {
     inner: Stylesheet,
     default_resources: MapResourceLoader,
@@ -104,7 +102,7 @@ impl PyStylesheet {
         let xsl_owned = xsl.to_owned();
         let base_ref = base_uri.clone();
         let inner = py
-            .allow_threads(|| {
+            .detach(|| {
                 Stylesheet::compile_with_loader(&xsl_owned, &config, &loader, base_ref.as_deref())
             })
             .map_err(to_py_err)?;
@@ -147,7 +145,7 @@ impl PyStylesheet {
         let effective_base = base_uri.or_else(|| self.default_base_uri.clone());
         let xml_owned = xml.to_owned();
         let params_map = params.unwrap_or_default();
-        py.allow_threads(|| {
+        py.detach(|| {
             let mut options = TransformOptions::new().with_loader(&loader);
             if let Some(ref b) = effective_base {
                 options = options.with_base_uri(b);
@@ -178,7 +176,7 @@ impl PyStylesheet {
         let xml_owned = xml.to_owned();
         let params_map = params.unwrap_or_default();
         let bytes = py
-            .allow_threads(|| {
+            .detach(|| {
                 let mut options = TransformOptions::new().with_loader(&loader);
                 if let Some(ref b) = effective_base {
                     options = options.with_base_uri(b);
@@ -190,7 +188,7 @@ impl PyStylesheet {
                     .transform_to_bytes_with_options(&xml_owned, &options)
             })
             .map_err(to_py_err)?;
-        Ok(PyBytes::new_bound(py, &bytes))
+        Ok(PyBytes::new(py, &bytes))
     }
 
     fn __repr__(&self) -> String {
@@ -280,7 +278,7 @@ fn transform_to_bytes<'py>(
 fn eval_xpath(py: Python<'_>, expr: &str, xml: &str) -> PyResult<String> {
     let expr_owned = expr.to_owned();
     let xml_owned = xml.to_owned();
-    py.allow_threads(|| {
+    py.detach(|| {
         let doc = XmlRsParser::with_secure_defaults()
             .parse(&xml_owned)
             .map_err(|e| XsltError::new_err(e.to_string()))?;
@@ -295,7 +293,7 @@ fn eval_xpath(py: Python<'_>, expr: &str, xml: &str) -> PyResult<String> {
 #[pymodule]
 fn jits_xslt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add("XsltError", m.py().get_type_bound::<XsltError>())?;
+    m.add("XsltError", m.py().get_type::<XsltError>())?;
     m.add_class::<PyStylesheet>()?;
     m.add_function(wrap_pyfunction!(transform, m)?)?;
     m.add_function(wrap_pyfunction!(transform_to_bytes, m)?)?;
