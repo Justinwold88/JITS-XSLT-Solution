@@ -1,0 +1,46 @@
+name: C API
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/jits-xslt-c/**"
+      - "crates/jits-xslt-core/**"
+      - "crates/jits-xslt-xpath/**"
+      - "crates/jits-xslt-tree/**"
+      - ".github/workflows/c-api.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/jits-xslt-c/**"
+      - "crates/jits-xslt-core/**"
+      - "crates/jits-xslt-xpath/**"
+      - "crates/jits-xslt-tree/**"
+      - ".github/workflows/c-api.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  c-api:
+    name: Build & Test C API (libjits_xslt_c)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format and lint jits-xslt-c
+        run: |
+          cargo fmt --manifest-path crates/jits-xslt-c/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/jits-xslt-c/Cargo.toml --all-targets -- -D warnings
+      - name: Build static and shared C library
+        run: cargo build --release --manifest-path crates/jits-xslt-c/Cargo.toml
+      - name: Compile and run C11 test harness
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror             -I crates/jits-xslt-c/include             crates/jits-xslt-c/tests/test_c_api.c             crates/jits-xslt-c/target/release/libjits_xslt_c.a             -lpthread -ldl -lm             -o target_test_c_api
+          ./target_test_c_api
