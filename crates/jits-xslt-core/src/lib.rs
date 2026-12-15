@@ -10,6 +10,14 @@ use std::fmt;
 use jits_xslt_tree::TreeError;
 use jits_xslt_xpath::XPathError;
 
+mod avt;
+mod pattern;
+mod uri;
+
+pub use avt::{parse_avt, AvtError, AvtPart};
+pub use pattern::{KeyPatternResolver, Pattern, PatternBranch, PatternError};
+pub use uri::{resolve_relative_uri, UriError};
+
 /// Security and execution limits for XSLT transformations (see ADR-0004).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -43,6 +51,15 @@ impl Default for EngineConfig {
 pub trait ResourceLoader {
     /// Loads a referenced XML/XSLT resource by URI.
     fn load(&self, uri: &str) -> Result<String, XsltError>;
+
+    /// Resolves a reference against its base URI.
+    ///
+    /// The default implementation follows RFC 3986 §5.2 and supports the
+    /// documented rootless-path behavior when no base is available. Hosts
+    /// with virtual resource names may override this method.
+    fn resolve(&self, base_uri: Option<&str>, href: &str) -> Result<String, XsltError> {
+        resolve_relative_uri(base_uri, href).map_err(|error| XsltError::Compile(error.to_string()))
+    }
 }
 
 /// Default resource loader that blocks all external resource access.
@@ -58,10 +75,18 @@ impl ResourceLoader for NoopResourceLoader {
 /// Errors returned during XSLT compilation or transformation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XsltError {
-    /// Placeholder error until Phase 3 XSLT 1.0 implementation lands.
+    /// Placeholder error until runtime transformation lands in Step 3.2.
     NotImplemented,
     /// External resource loading was attempted while disabled.
     ExternalResourceDisabled(String),
+    /// Invalid stylesheet structure or URI handling during compilation.
+    Compile(String),
+    /// Malformed attribute value template.
+    InvalidAvt(String),
+    /// Malformed XSLT match pattern.
+    InvalidPattern(String),
+    /// A direct or indirect import/include cycle was found.
+    ImportCycle(String),
     /// Underlying XML tree error.
     Tree(TreeError),
     /// Underlying XPath error.
@@ -75,6 +100,10 @@ impl fmt::Display for XsltError {
             Self::ExternalResourceDisabled(uri) => {
                 write!(f, "external resource loading is disabled for URI: {uri}")
             }
+            Self::Compile(message) => write!(f, "stylesheet compilation error: {message}"),
+            Self::InvalidAvt(message) => write!(f, "invalid attribute value template: {message}"),
+            Self::InvalidPattern(message) => write!(f, "invalid match pattern: {message}"),
+            Self::ImportCycle(uri) => write!(f, "stylesheet import/include cycle at URI: {uri}"),
             Self::Tree(err) => write!(f, "tree error: {err}"),
             Self::XPath(err) => write!(f, "xpath error: {err}"),
         }
@@ -95,7 +124,7 @@ impl From<XPathError> for XsltError {
     }
 }
 
-/// Compiled XSLT 1.0 stylesheet stub.
+/// Compiled XSLT 1.0 stylesheet stub (wired to `compile.rs` in Step 3.1 Part 2).
 #[derive(Debug)]
 pub struct Stylesheet {
     config: EngineConfig,
