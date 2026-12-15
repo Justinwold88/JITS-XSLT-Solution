@@ -41,5 +41,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "transform_xslt"
+path = "fuzz_targets/transform_xslt.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
