@@ -29,6 +29,10 @@ W3C_CATALOG_NS = "http://www.w3.org/2012/10/xslt-test-catalog"
 W3C_NS = {"t": W3C_CATALOG_NS}
 
 _XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^?]*\?>\s*")
+_HTML_VOID_TAG_RE = re.compile(
+    r"<(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)(\b[^>]*)?(?<!/)>",
+    re.IGNORECASE,
+)
 _WRAPPER_OPEN = "<_jits_c14n_root_>"
 _WRAPPER_CLOSE = "</_jits_c14n_root_>"
 
@@ -131,7 +135,21 @@ def _evaluate_xpath1_assert(expr: str, stdout: str) -> tuple[bool, str]:
             doc = LXML_ET.fromstring(wrapped, parser=parser)
             tree = doc.getroottree()
         except Exception as exc:
-            return False, f"assert XML parse failed: {exc}"
+            # HTML output (XSLT 1.0 §16.2) leaves void elements like <meta> unclosed.
+            closed = _HTML_VOID_TAG_RE.sub(lambda m: f"<{m.group(1)}{m.group(2) or ''}/>", body)
+            if closed != body:
+                try:
+                    doc = LXML_ET.fromstring(closed.encode("utf-8"), parser=parser)
+                    tree = doc.getroottree()
+                except Exception:
+                    try:
+                        wrapped_html = f"{_WRAPPER_OPEN}{closed}{_WRAPPER_CLOSE}".encode("utf-8")
+                        doc = LXML_ET.fromstring(wrapped_html, parser=parser)
+                        tree = doc.getroottree()
+                    except Exception:
+                        return False, f"assert XML parse failed: {exc}"
+            else:
+                return False, f"assert XML parse failed: {exc}"
 
     try:
         result = tree.xpath(expr_clean)
@@ -425,7 +443,7 @@ def run_w3c_suite(
 
             try:
                 proc = subprocess.run(
-                    [str(engine_bin), str(xsl_path), str(xml_path)],
+                    [str(engine_bin), "--allow-external-resources", str(xsl_path), str(xml_path)],
                     capture_output=True,
                     text=True,
                     timeout=timeout_s,

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use jits_xslt_tree::TreeError;
@@ -13,6 +14,7 @@ use jits_xslt_xpath::XPathError;
 mod avt;
 mod compile;
 mod decimal;
+mod documents;
 mod eval;
 mod numbering;
 mod pattern;
@@ -28,6 +30,9 @@ pub use compile::{
 };
 pub use pattern::{KeyPatternResolver, Pattern, PatternBranch, PatternError};
 pub use uri::{resolve_relative_uri, UriError};
+
+/// An XPath 1.0 value, as [`TransformOptions::params`] takes it.
+pub use jits_xslt_xpath::Value;
 
 /// Security and execution limits for XSLT transformations (see ADR-0004).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +85,99 @@ pub struct NoopResourceLoader;
 impl ResourceLoader for NoopResourceLoader {
     fn load(&self, uri: &str) -> Result<String, XsltError> {
         Err(XsltError::ExternalResourceDisabled(uri.to_owned()))
+    }
+}
+
+/// Per-transformation inputs for [`Stylesheet::transform_with_options`] and
+/// [`Stylesheet::transform_to_bytes_with_options`] (ADR-0010).
+///
+/// The default has no source base URI, a [`NoopResourceLoader`] and no
+/// parameters, which is what [`Stylesheet::transform`] uses.
+///
+/// ```
+/// use jits_xslt_core::{EngineConfig, Stylesheet, TransformOptions};
+///
+/// let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:output method="text"/>
+///   <xsl:param name="greeting" select="'hello'"/>
+///   <xsl:template match="/"><xsl:value-of select="$greeting"/></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let stylesheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+/// let options = TransformOptions::new().with_string_param("greeting", "hi");
+/// assert_eq!(stylesheet.transform_with_options("<doc/>", &options).unwrap(), "hi");
+/// ```
+#[derive(Clone)]
+pub struct TransformOptions<'a> {
+    /// Base URI of the source document. `document()` resolves URIs taken
+    /// from source nodes against it, and `unparsed-entity-uri()` resolves
+    /// relative system identifiers against it. `None` leaves them as written.
+    pub base_uri: Option<&'a str>,
+    /// Loads the documents `document()` asks for. Used only when
+    /// [`EngineConfig::allow_external_resources`] is `true`.
+    pub loader: &'a dyn ResourceLoader,
+    /// Values for top-level `xsl:param`s, by expanded name. They replace the
+    /// parameters' defaults; names the stylesheet does not declare as a
+    /// top-level `xsl:param` are ignored. A node-set value must be empty,
+    /// because the caller cannot hold nodes of this transformation.
+    pub params: BTreeMap<ExpandedQName, Value>,
+}
+
+impl Default for TransformOptions<'_> {
+    fn default() -> Self {
+        Self {
+            base_uri: None,
+            loader: &NoopResourceLoader,
+            params: BTreeMap::new(),
+        }
+    }
+}
+
+impl fmt::Debug for TransformOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransformOptions")
+            .field("base_uri", &self.base_uri)
+            .field("loader", &format_args!("&dyn ResourceLoader"))
+            .field("params", &self.params)
+            .finish()
+    }
+}
+
+impl<'a> TransformOptions<'a> {
+    /// Returns the default options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the source document's base URI.
+    #[must_use]
+    pub fn with_base_uri(mut self, base_uri: &'a str) -> Self {
+        self.base_uri = Some(base_uri);
+        self
+    }
+
+    /// Sets the loader `document()` uses.
+    #[must_use]
+    pub fn with_loader(mut self, loader: &'a dyn ResourceLoader) -> Self {
+        self.loader = loader;
+        self
+    }
+
+    /// Binds the top-level parameter `name` to `value`.
+    #[must_use]
+    pub fn with_param(mut self, name: ExpandedQName, value: Value) -> Self {
+        self.params.insert(name, value);
+        self
+    }
+
+    /// Binds the top-level parameter `local_name` (in no namespace) to a
+    /// string, like `xsltproc --stringparam`.
+    #[must_use]
+    pub fn with_string_param(self, local_name: &str, value: &str) -> Self {
+        self.with_param(
+            ExpandedQName::local(local_name),
+            Value::String(value.to_owned()),
+        )
     }
 }
 

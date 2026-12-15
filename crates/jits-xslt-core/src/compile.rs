@@ -3,17 +3,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jits_xslt_tree::{Document, NodeId, NodeKind, XmlParser, XmlRsParser, XML_NAMESPACE_URI};
+use jits_xslt_tree::{Document, NodeId, NodeKind, XML_NAMESPACE_URI};
 use jits_xslt_xpath::{CompiledExpr, Context, Value};
 
 use crate::avt::{parse_avt, AvtPart};
 use crate::pattern::Pattern;
-use crate::{EngineConfig, NoopResourceLoader, ResourceLoader, XsltError};
+use crate::{EngineConfig, NoopResourceLoader, ResourceLoader, TransformOptions, XsltError};
 
 const XSLT_NAMESPACE_URI: &str = "http://www.w3.org/1999/XSL/Transform";
 
 /// A namespace-resolved QName used for template names and modes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// It orders by namespace URI (no namespace first), then by local name, so it
+/// can key a `BTreeMap` such as [`TransformOptions::params`](crate::TransformOptions::params).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExpandedQName {
     /// Namespace URI, or `None` for unprefixed names.
     pub namespace: Option<String>,
@@ -222,6 +225,11 @@ pub struct TemplateRule {
     pub name: Option<ExpandedQName>,
     /// Compiled template body.
     pub body: Vec<TemplateNode>,
+    /// The stylesheet module the rule comes from: 0 for the principal
+    /// stylesheet, then every imported or included module in the order the
+    /// compiler first reached it. `document()` resolves relative URIs against
+    /// this module's base URI, and `document('')` returns this module's tree.
+    pub module: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +238,10 @@ pub(crate) struct GlobalBinding {
     pub(crate) namespaces: HashMap<String, String>,
     pub(crate) select: Option<CompiledExpression>,
     pub(crate) body: Vec<TemplateNode>,
+    /// `xsl:param` (true) or `xsl:variable` (false). Only parameters take
+    /// values from [`TransformOptions::params`](crate::TransformOptions::params).
+    pub(crate) is_param: bool,
+    pub(crate) module: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +279,27 @@ pub(crate) struct AttributeSetDefinition {
     pub(crate) name: ExpandedQName,
     pub(crate) uses: Vec<ExpandedQName>,
     pub(crate) body: Vec<TemplateNode>,
+    pub(crate) module: usize,
+}
+
+/// One stylesheet module: the principal stylesheet, or a module reached
+/// through `xsl:import` or `xsl:include`. The tree is kept for
+/// `document('')`, which returns it as if it were a source document.
+#[derive(Debug, Clone)]
+pub(crate) struct StylesheetModule {
+    pub(crate) document: Arc<Document>,
+    pub(crate) base_uri: Option<String>,
+}
+
+/// The merged result of every `xsl:namespace-alias` for one stylesheet
+/// namespace (XSLT 1.0 §7.1.1). `None` stands for the null namespace, which
+/// `#default` names when no default namespace is declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamespaceAlias {
+    pub(crate) result_namespace: Option<String>,
+    /// The prefix the alias asked for (`""` for `#default`), so the result
+    /// tree can reuse it when it declares the result namespace.
+    pub(crate) result_prefix: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +324,7 @@ struct Step33Declaration {
     import_precedence: u64,
     document_order: u64,
     forwards_compatible: bool,
+    module: usize,
 }
 
 /// A compiled XSLT 1.0 stylesheet and its runtime execution plan.
@@ -304,6 +338,10 @@ pub struct Stylesheet {
     pub(crate) space_rules: Vec<SpaceRule>,
     pub(crate) attribute_sets: Vec<AttributeSetDefinition>,
     pub(crate) decimal_formats: Vec<DecimalFormat>,
+    /// Every stylesheet module; index 0 is the principal stylesheet.
+    pub(crate) modules: Vec<StylesheetModule>,
+    /// Stylesheet namespace URI (`None` = null namespace) -> its alias.
+    pub(crate) namespace_aliases: HashMap<Option<String>, NamespaceAlias>,
 }
 
 impl Stylesheet {
@@ -332,6 +370,7 @@ impl Stylesheet {
             global_declarations: Vec::new(),
             step33_declarations: Vec::new(),
             next_top_level_order: 0,
+            modules: Vec::new(),
         };
         let root = document.document_element().ok_or_else(|| {
             XsltError::Compile("stylesheet document has no document element".to_owned())
@@ -342,7 +381,7 @@ impl Stylesheet {
             compiler.active_uris.push(uri.clone());
         }
         compiler.compile_module(document, root, root_uri, root_info)?;
-        let (keys, space_rules, attribute_sets, decimal_formats) =
+        let (keys, space_rules, attribute_sets, decimal_formats, namespace_aliases) =
             compile_step33_declarations(&compiler.step33_declarations)?;
 
         Ok(Self {
@@ -354,6 +393,8 @@ impl Stylesheet {
             space_rules,
             attribute_sets,
             decimal_formats,
+            modules: compiler.modules,
+            namespace_aliases,
         })
     }
 
@@ -388,16 +429,43 @@ impl Stylesheet {
         rules
     }
 
-    /// Transforms an XML document string as UTF-8.
+    /// Transforms an XML document string and returns the serialized result
+    /// as a Rust string.
+    ///
+    /// The text is the same as [`Stylesheet::transform_to_bytes`] writes,
+    /// before it is encoded: with `encoding="US-ASCII"` or `"ISO-8859-1"`
+    /// every character the encoding cannot hold is already a character
+    /// reference such as `&#8364;`, and with `UTF-16` the string is still
+    /// UTF-8. Uses [`TransformOptions::default`].
     pub fn transform(&self, xml: &str) -> Result<String, XsltError> {
-        String::from_utf8(self.transform_to_bytes(xml)?)
-            .map_err(|error| XsltError::Serialization(error.to_string()))
+        self.transform_with_options(xml, &TransformOptions::default())
     }
 
-    /// Transforms an XML document string into serialized bytes.
-    ///
+    /// Transforms an XML document string into bytes in the `xsl:output`
+    /// encoding. Uses [`TransformOptions::default`].
     pub fn transform_to_bytes(&self, xml: &str) -> Result<Vec<u8>, XsltError> {
-        crate::eval::transform(self, xml, &self.config)
+        self.transform_to_bytes_with_options(xml, &TransformOptions::default())
+    }
+
+    /// Like [`Stylesheet::transform`], with a source base URI, a resource
+    /// loader for `document()`, and values for top-level `xsl:param`s.
+    pub fn transform_with_options(
+        &self,
+        xml: &str,
+        options: &TransformOptions<'_>,
+    ) -> Result<String, XsltError> {
+        crate::eval::transform_to_string(self, xml, &self.config, options)
+    }
+
+    /// Like [`Stylesheet::transform_to_bytes`], with a source base URI, a
+    /// resource loader for `document()`, and values for top-level
+    /// `xsl:param`s.
+    pub fn transform_to_bytes_with_options(
+        &self,
+        xml: &str,
+        options: &TransformOptions<'_>,
+    ) -> Result<Vec<u8>, XsltError> {
+        crate::eval::transform(self, xml, &self.config, options)
     }
 }
 
@@ -415,6 +483,7 @@ struct TopLevelNode {
     base_uri: Option<String>,
     forwards_compatible: bool,
     simplified_root: bool,
+    module: usize,
 }
 
 #[derive(Debug, Default)]
@@ -435,9 +504,20 @@ struct Compiler<'a> {
     global_declarations: Vec<GlobalDeclaration>,
     step33_declarations: Vec<Step33Declaration>,
     next_top_level_order: u64,
+    modules: Vec<StylesheetModule>,
 }
 
 impl Compiler<'_> {
+    /// Records a stylesheet module and returns its index in the stylesheet's
+    /// module list (the `module` of the rules and bindings it declares).
+    fn add_module(&mut self, document: &Arc<Document>, base_uri: Option<String>) -> usize {
+        self.modules.push(StylesheetModule {
+            document: Arc::clone(document),
+            base_uri,
+        });
+        self.modules.len() - 1
+    }
+
     fn compile_module(
         &mut self,
         document: Arc<Document>,
@@ -446,6 +526,7 @@ impl Compiler<'_> {
         info: RootInfo,
     ) -> Result<(), XsltError> {
         validate_root_attributes(&document, info)?;
+        let module = self.add_module(&document, base_uri.clone());
         if info.simplified {
             let precedence = self.next_precedence;
             self.next_precedence = self.next_precedence.saturating_add(1);
@@ -456,7 +537,7 @@ impl Compiler<'_> {
             )?];
             let pattern = Pattern::parse("/")
                 .map_err(|error| XsltError::InvalidPattern(error.to_string()))?;
-            self.push_rule(Some(pattern), 0.5, precedence, None, None, body);
+            self.push_rule(Some(pattern), 0.5, precedence, None, None, body, module);
             return Ok(());
         }
 
@@ -467,6 +548,7 @@ impl Compiler<'_> {
             base_uri.clone(),
             info.forwards_compatible,
             false,
+            module,
         )?;
 
         for import in expanded.imports {
@@ -503,7 +585,15 @@ impl Compiler<'_> {
                 )?];
                 let pattern = Pattern::parse("/")
                     .map_err(|error| XsltError::InvalidPattern(error.to_string()))?;
-                self.push_rule(Some(pattern), 0.5, precedence, None, None, body);
+                self.push_rule(
+                    Some(pattern),
+                    0.5,
+                    precedence,
+                    None,
+                    None,
+                    body,
+                    declaration.module,
+                );
                 continue;
             }
             self.step33_declarations.push(Step33Declaration {
@@ -512,6 +602,7 @@ impl Compiler<'_> {
                 import_precedence: precedence,
                 document_order: self.next_top_level_order,
                 forwards_compatible: declaration.forwards_compatible,
+                module: declaration.module,
             });
             self.next_top_level_order = self.next_top_level_order.saturating_add(1);
             compile_top_level_node(
@@ -519,6 +610,7 @@ impl Compiler<'_> {
                 declaration.node,
                 declaration.forwards_compatible,
                 precedence,
+                declaration.module,
                 &mut self.next_document_order,
                 &mut self.template_rules,
                 &mut self.output_declarations,
@@ -536,6 +628,7 @@ impl Compiler<'_> {
         base_uri: Option<String>,
         forwards_compatible: bool,
         mut seen_non_import: bool,
+        module: usize,
     ) -> Result<ExpandedTopLevel, XsltError> {
         validate_import_order(&document, root)?;
         let mut expanded = ExpandedTopLevel::default();
@@ -552,6 +645,7 @@ impl Compiler<'_> {
                     base_uri: base_uri.clone(),
                     forwards_compatible,
                     simplified_root: false,
+                    module,
                 });
             } else if is_xsl(&document, child, "include") {
                 let href = required_attribute(&document, child, "href")?;
@@ -565,6 +659,7 @@ impl Compiler<'_> {
                     XsltError::Compile(format!("included stylesheet `{resolved_uri}` has no root"))
                 })?;
                 let root_info = stylesheet_root(&included, included_root)?;
+                let included_module = self.add_module(&included, Some(resolved_uri.clone()));
                 self.active_uris.push(resolved_uri.clone());
                 let result = if root_info.simplified {
                     let mut nested = ExpandedTopLevel::default();
@@ -574,6 +669,7 @@ impl Compiler<'_> {
                         base_uri: Some(resolved_uri.clone()),
                         forwards_compatible: root_info.forwards_compatible,
                         simplified_root: true,
+                        module: included_module,
                     });
                     Ok(nested)
                 } else {
@@ -583,6 +679,7 @@ impl Compiler<'_> {
                         Some(resolved_uri.clone()),
                         root_info.forwards_compatible,
                         seen_non_import,
+                        included_module,
                     )
                 };
                 self.active_uris.pop();
@@ -600,6 +697,7 @@ impl Compiler<'_> {
                     base_uri: base_uri.clone(),
                     forwards_compatible,
                     simplified_root: false,
+                    module,
                 });
             }
         }
@@ -621,6 +719,7 @@ impl Compiler<'_> {
         Ok(resolved)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_rule(
         &mut self,
         pattern: Option<Pattern>,
@@ -629,6 +728,7 @@ impl Compiler<'_> {
         mode: Option<ExpandedQName>,
         name: Option<ExpandedQName>,
         body: Vec<TemplateNode>,
+        module: usize,
     ) {
         self.template_rules.push(TemplateRule {
             pattern,
@@ -638,6 +738,7 @@ impl Compiler<'_> {
             mode,
             name,
             body,
+            module,
         });
         self.next_document_order = self.next_document_order.saturating_add(1);
     }
@@ -649,6 +750,7 @@ fn compile_top_level_node(
     node: NodeId,
     forwards_compatible: bool,
     precedence: u64,
+    module: usize,
     next_document_order: &mut u64,
     rules: &mut Vec<TemplateRule>,
     output_declarations: &mut Vec<OutputDeclaration>,
@@ -676,6 +778,7 @@ fn compile_top_level_node(
             node,
             forwards_compatible,
             precedence,
+            module,
             next_document_order,
             rules,
         )?;
@@ -722,6 +825,8 @@ fn compile_top_level_node(
             namespaces: namespace_bindings(document, node),
             select,
             body: compile_children(document, node, forwards_compatible)?,
+            is_param: local == "param",
+            module,
         };
         global_declarations.push(GlobalDeclaration {
             import_precedence: precedence,
@@ -912,6 +1017,7 @@ type Step33Compiled = (
     Vec<SpaceRule>,
     Vec<AttributeSetDefinition>,
     Vec<DecimalFormat>,
+    HashMap<Option<String>, NamespaceAlias>,
 );
 
 fn compile_step33_declarations(
@@ -921,6 +1027,8 @@ fn compile_step33_declarations(
     let mut space_rules = Vec::new();
     let mut attribute_sets = Vec::new();
     let mut decimal_declarations = Vec::new();
+    // Stylesheet namespace -> (import precedence, document order, alias).
+    let mut aliases: HashMap<Option<String>, (u64, u64, NamespaceAlias)> = HashMap::new();
 
     for declaration in declarations {
         let document = &declaration.document;
@@ -1016,16 +1124,82 @@ fn compile_step33_declarations(
                         }
                     }
                 }
-                attribute_sets.push(AttributeSetDefinition { name, uses, body });
+                attribute_sets.push(AttributeSetDefinition {
+                    name,
+                    uses,
+                    body,
+                    module: declaration.module,
+                });
             }
             "decimal-format" => decimal_declarations.push(declaration.clone()),
+            "namespace-alias" => {
+                let namespaces = namespace_bindings(document, node);
+                let stylesheet_namespace = alias_prefix_namespace(
+                    &namespaces,
+                    &required_attribute(document, node, "stylesheet-prefix")?,
+                    "stylesheet-prefix",
+                )?;
+                let result_prefix = required_attribute(document, node, "result-prefix")?;
+                let result_namespace =
+                    alias_prefix_namespace(&namespaces, &result_prefix, "result-prefix")?;
+                let alias = NamespaceAlias {
+                    result_namespace,
+                    result_prefix: if result_prefix == "#default" {
+                        String::new()
+                    } else {
+                        result_prefix
+                    },
+                };
+                // The highest import precedence wins; at equal precedence the
+                // later declaration wins (the recovery XSLT 1.0 §7.1.1 allows).
+                let rank = (declaration.import_precedence, declaration.document_order);
+                let replace = aliases
+                    .get(&stylesheet_namespace)
+                    .map_or(true, |(precedence, order, _)| rank >= (*precedence, *order));
+                if replace {
+                    aliases.insert(stylesheet_namespace, (rank.0, rank.1, alias));
+                }
+            }
             _ => {}
         }
     }
 
     validate_attribute_set_cycles(&attribute_sets)?;
     let decimal_formats = merge_decimal_formats(&decimal_declarations)?;
-    Ok((keys, space_rules, attribute_sets, decimal_formats))
+    let namespace_aliases = aliases
+        .into_iter()
+        .map(|(namespace, (_, _, alias))| (namespace, alias))
+        .collect();
+    Ok((
+        keys,
+        space_rules,
+        attribute_sets,
+        decimal_formats,
+        namespace_aliases,
+    ))
+}
+
+/// The namespace an `xsl:namespace-alias` prefix stands for. `#default` is
+/// the default namespace, or the null namespace (`None`) when there is none;
+/// any other prefix must be declared on or above the declaration.
+fn alias_prefix_namespace(
+    namespaces: &HashMap<String, String>,
+    prefix: &str,
+    attribute_name: &str,
+) -> Result<Option<String>, XsltError> {
+    if prefix == "#default" {
+        return Ok(namespaces.get("").filter(|uri| !uri.is_empty()).cloned());
+    }
+    namespaces
+        .get(prefix)
+        .filter(|_| !prefix.is_empty())
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| {
+            XsltError::Compile(format!(
+                "xsl:namespace-alias {attribute_name} `{prefix}` is not a declared namespace prefix"
+            ))
+        })
 }
 
 fn contains_variable_reference(source: &str) -> bool {
@@ -1239,6 +1413,7 @@ fn compile_template(
     node: NodeId,
     forwards_compatible: bool,
     precedence: u64,
+    module: usize,
     next_document_order: &mut u64,
     rules: &mut Vec<TemplateRule>,
 ) -> Result<(), XsltError> {
@@ -1298,6 +1473,7 @@ fn compile_template(
                 mode: mode.clone(),
                 name: name.clone(),
                 body: body.clone(),
+                module,
             });
             *next_document_order = next_document_order.saturating_add(1);
         }
@@ -1310,6 +1486,7 @@ fn compile_template(
             mode,
             name,
             body,
+            module,
         });
         *next_document_order = next_document_order.saturating_add(1);
     }
@@ -1978,9 +2155,7 @@ fn resolve_qname(
 }
 
 fn parse_xml(source: &str) -> Result<Document, XsltError> {
-    XmlRsParser::with_secure_defaults()
-        .parse(source)
-        .map_err(XsltError::Tree)
+    crate::documents::parse_xml_text(source)
 }
 
 #[cfg(test)]

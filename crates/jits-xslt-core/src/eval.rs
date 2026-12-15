@@ -1,11 +1,13 @@
 //! XSLT template dispatch, focus management, variables, and instruction evaluation.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use jits_xslt_tree::{
-    AttributeType, DocId, Document, DocumentBuilder, DocumentPool, DocumentStore, NodeId, NodeKind,
-    NodeRef, XmlParser, XmlRsParser, XML_NAMESPACE_URI,
+    AttributeType, DocId, Document, DocumentBuilder, DocumentStore, NodeId, NodeKind, NodeRef,
+    XML_NAMESPACE_URI,
 };
 use jits_xslt_xpath::{
     Arity, Context, CoreFunctions, EvalLimits, ExpandedName, FunctionResolver, Namespaces, Value,
@@ -17,14 +19,16 @@ use crate::compile::{
     TemplateNode, TemplateRule,
 };
 use crate::decimal::format_number as format_decimal_number;
+use crate::documents::{parse_xml_text, DocumentKey, TransformDocuments};
 use crate::numbering::format_numbers;
 use crate::pattern::Pattern;
 use crate::result::{OutputBudget, ResultBuilder, ResultTree};
-use crate::serialize::serialize_bytes;
+use crate::serialize::{serialize_bytes, serialize_string};
 use crate::sort::{compare_keys, CaseOrder, SortDataType, SortOrder, SortSettings, SortValue};
 use crate::{
-    CompiledAttribute, CompiledAttributeValue, CompiledAvtPart, CompiledExpression, EngineConfig,
-    ExpandedQName, Stylesheet, XsltError,
+    resolve_relative_uri, CompiledAttribute, CompiledAttributeValue, CompiledAvtPart,
+    CompiledExpression, EngineConfig, ExpandedQName, ResourceLoader, Stylesheet, TransformOptions,
+    XsltError,
 };
 
 const XSLT_NAMESPACE_URI: &str = "http://www.w3.org/1999/XSL/Transform";
@@ -33,15 +37,16 @@ pub(crate) fn build_result_tree(
     stylesheet: &Stylesheet,
     xml: &str,
     config: &EngineConfig,
+    options: &TransformOptions<'_>,
 ) -> Result<ResultTree, XsltError> {
-    let mut source = XmlRsParser::with_secure_defaults().parse(xml)?;
+    let mut source = parse_xml_text(xml)?;
     if stylesheet.space_rules.iter().any(|rule| !rule.preserve) {
         source = strip_source_whitespace(&source, &stylesheet.space_rules)?;
     }
-    let mut documents = DocumentPool::new();
-    documents.add(source);
+    let documents = TransformDocuments::new(source, options.base_uri);
     let budget = OutputBudget::new(config.max_output_bytes);
-    let mut context = TransformContext::new(stylesheet, config, documents, budget);
+    let mut context = TransformContext::new(stylesheet, config, documents, budget, options.loader);
+    context.bind_top_level_params(options)?;
     context.dispatch(
         NodeRef::primary(NodeId::ROOT),
         None,
@@ -53,13 +58,31 @@ pub(crate) fn build_result_tree(
     context.result.finish()
 }
 
+/// Transforms `xml` and returns the serialized result in the output encoding.
 pub(crate) fn transform(
     stylesheet: &Stylesheet,
     xml: &str,
     config: &EngineConfig,
+    options: &TransformOptions<'_>,
 ) -> Result<Vec<u8>, XsltError> {
-    let result = build_result_tree(stylesheet, xml, config)?;
+    let result = build_result_tree(stylesheet, xml, config, options)?;
     serialize_bytes(
+        &result,
+        stylesheet.output_profile(),
+        config.max_output_bytes,
+    )
+}
+
+/// Transforms `xml` and returns the serialized result as a Rust string, with
+/// characters the output encoding cannot hold already escaped.
+pub(crate) fn transform_to_string(
+    stylesheet: &Stylesheet,
+    xml: &str,
+    config: &EngineConfig,
+    options: &TransformOptions<'_>,
+) -> Result<String, XsltError> {
+    let result = build_result_tree(stylesheet, xml, config, options)?;
+    serialize_string(
         &result,
         stylesheet.output_profile(),
         config.max_output_bytes,
@@ -244,7 +267,8 @@ impl RuntimeValue {
 struct TransformContext<'a> {
     stylesheet: &'a Stylesheet,
     config: &'a EngineConfig,
-    documents: DocumentPool,
+    documents: TransformDocuments,
+    loader: &'a dyn ResourceLoader,
     result: ResultBuilder,
     budget: OutputBudget,
     focus: Focus,
@@ -254,20 +278,29 @@ struct TransformContext<'a> {
     global_values: HashMap<ExpandedQName, RuntimeValue>,
     resolving_globals: HashSet<ExpandedQName>,
     key_cache: RefCell<KeyIndexCache>,
+    /// The stylesheet module whose instructions are running, for the base
+    /// URI of `document()` and for `document('')`.
+    module: usize,
+    /// An XSLT error raised inside an XPath function. `XPathError` cannot
+    /// carry it, so the function parks it here and `evaluate` returns it in
+    /// place of the XPath error that unwound the evaluation.
+    function_error: RefCell<Option<XsltError>>,
 }
 
 impl<'a> TransformContext<'a> {
     fn new(
         stylesheet: &'a Stylesheet,
         config: &'a EngineConfig,
-        documents: DocumentPool,
+        documents: TransformDocuments,
         budget: OutputBudget,
+        loader: &'a dyn ResourceLoader,
     ) -> Self {
         let root = NodeRef::new(DocId::PRIMARY, NodeId::ROOT);
         Self {
             stylesheet,
             config,
             documents,
+            loader,
             result: ResultBuilder::new(budget.clone()),
             budget,
             focus: Focus {
@@ -283,7 +316,32 @@ impl<'a> TransformContext<'a> {
             global_values: HashMap::new(),
             resolving_globals: HashSet::new(),
             key_cache: RefCell::new(KeyIndexCache::default()),
+            module: 0,
+            function_error: RefCell::new(None),
         }
+    }
+
+    /// Binds the caller's values to the stylesheet's top-level `xsl:param`s
+    /// (XSLT 1.0 §11.4). A bound parameter never evaluates its default.
+    fn bind_top_level_params(&mut self, options: &TransformOptions<'_>) -> Result<(), XsltError> {
+        for (name, value) in &options.params {
+            if matches!(value, Value::NodeSet(nodes) if !nodes.is_empty()) {
+                return Err(XsltError::Runtime(format!(
+                    "top-level parameter `{}` cannot be bound to a non-empty node-set",
+                    name.local
+                )));
+            }
+            let declared = self
+                .stylesheet
+                .global_variables
+                .iter()
+                .any(|binding| binding.is_param && binding.name == *name);
+            if declared {
+                self.global_values
+                    .insert(name.clone(), RuntimeValue::XPath(value.clone()));
+            }
+        }
+        Ok(())
     }
 
     fn dispatch(
@@ -354,6 +412,7 @@ impl<'a> TransformContext<'a> {
         let previous_focus = self.focus.clone();
         let previous_current = self.current_node;
         let previous_scope_count = self.scopes.len();
+        let previous_module = std::mem::replace(&mut self.module, rule.module);
         self.focus = Focus {
             node,
             mode,
@@ -367,6 +426,7 @@ impl<'a> TransformContext<'a> {
         self.scopes.truncate(previous_scope_count);
         self.focus = previous_focus;
         self.current_node = previous_current;
+        self.module = previous_module;
         result
     }
 
@@ -458,24 +518,38 @@ impl<'a> TransformContext<'a> {
                     attributes,
                     children,
                 } => {
+                    // xsl:namespace-alias (§7.1.1) renames the namespaces of
+                    // literal result elements and their attributes only.
+                    let mut aliased_namespaces = Cow::Borrowed(&**namespaces);
                     let name = ExpandedQName {
-                        namespace: namespace.clone(),
+                        namespace: self.alias_namespace(namespace, &mut aliased_namespaces),
                         local: local_name.clone(),
                     };
                     let mut output_attributes = self.collect_attribute_sets(attribute_sets)?;
                     output_attributes.reserve(attributes.len());
                     for attribute in attributes {
                         let value = self.attribute_value(attribute, namespaces)?;
+                        // A no-namespace attribute is not in the default
+                        // namespace, so `#default` never renames it.
+                        let attribute_namespace = if attribute.namespace.is_some() {
+                            self.alias_namespace(&attribute.namespace, &mut aliased_namespaces)
+                        } else {
+                            None
+                        };
                         output_attributes.push((
                             ExpandedQName {
-                                namespace: attribute.namespace.clone(),
+                                namespace: attribute_namespace,
                                 local: attribute.local_name.clone(),
                             },
                             value,
                         ));
                     }
-                    self.result
-                        .start_element(name, namespaces, output_attributes, false)?;
+                    self.result.start_element(
+                        name,
+                        &aliased_namespaces,
+                        output_attributes,
+                        false,
+                    )?;
                     let old_scope_count = self.scopes.len();
                     self.scopes.push(HashMap::new());
                     let result = self.instantiate_nodes(children);
@@ -502,6 +576,29 @@ impl<'a> TransformContext<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Applies `xsl:namespace-alias` to a literal result node's namespace.
+    /// When an alias applies, `preferred` gains the alias's result prefix so
+    /// the result tree declares the namespace with the prefix the stylesheet
+    /// asked for, even where that prefix is not in scope.
+    fn alias_namespace(
+        &self,
+        namespace: &Option<String>,
+        preferred: &mut Cow<'_, HashMap<String, String>>,
+    ) -> Option<String> {
+        let Some(alias) = self.stylesheet.namespace_aliases.get(namespace) else {
+            return namespace.clone();
+        };
+        if let Some(result_namespace) = &alias.result_namespace {
+            let bound = preferred.get(&alias.result_prefix);
+            if bound != Some(result_namespace) {
+                preferred
+                    .to_mut()
+                    .insert(alias.result_prefix.clone(), result_namespace.clone());
+            }
+        }
+        alias.result_namespace.clone()
     }
 
     fn instantiate_instruction(
@@ -885,32 +982,44 @@ impl<'a> TransformContext<'a> {
             for dependency in &set.uses {
                 self.append_attribute_set(dependency, active, output)?;
             }
-            for node in &set.body {
-                let TemplateNode::Instruction {
-                    local_name,
-                    namespaces,
-                    attributes,
-                    children,
-                } = node
-                else {
-                    continue;
-                };
-                if local_name != "attribute" {
-                    continue;
-                }
-                let raw_name = self.avt_attribute(attributes, "name", namespaces)?;
-                let namespace = self.optional_avt_attribute(attributes, "namespace", namespaces)?;
-                let expanded =
-                    construct_name(&raw_name, namespace.as_deref(), namespaces, "xsl:attribute")?;
-                let previous_scope_count = self.scopes.len();
-                self.scopes.push(HashMap::new());
-                let fragment = self.capture_fragment(children);
-                self.scopes.truncate(previous_scope_count);
-                let value = fragment?.string_value(NodeId::ROOT);
-                output.push((expanded, value));
-            }
+            let previous_module = std::mem::replace(&mut self.module, set.module);
+            let appended = self.append_attribute_set_body(&set, output);
+            self.module = previous_module;
+            appended?;
         }
         active.pop();
+        Ok(())
+    }
+
+    fn append_attribute_set_body(
+        &mut self,
+        set: &AttributeSetDefinition,
+        output: &mut Vec<(ExpandedQName, String)>,
+    ) -> Result<(), XsltError> {
+        for node in &set.body {
+            let TemplateNode::Instruction {
+                local_name,
+                namespaces,
+                attributes,
+                children,
+            } = node
+            else {
+                continue;
+            };
+            if local_name != "attribute" {
+                continue;
+            }
+            let raw_name = self.avt_attribute(attributes, "name", namespaces)?;
+            let namespace = self.optional_avt_attribute(attributes, "namespace", namespaces)?;
+            let expanded =
+                construct_name(&raw_name, namespace.as_deref(), namespaces, "xsl:attribute")?;
+            let previous_scope_count = self.scopes.len();
+            self.scopes.push(HashMap::new());
+            let fragment = self.capture_fragment(children);
+            self.scopes.truncate(previous_scope_count);
+            let value = fragment?.string_value(NodeId::ROOT);
+            output.push((expanded, value));
+        }
         Ok(())
     }
 
@@ -1310,6 +1419,14 @@ impl<'a> TransformContext<'a> {
             &self.stylesheet.keys,
             &self.key_cache,
             &self.stylesheet.decimal_formats,
+            DocumentFunction {
+                stylesheet: self.stylesheet,
+                allow_external_resources: self.config.allow_external_resources,
+                documents: &self.documents,
+                loader: self.loader,
+                module: self.module,
+                error: &self.function_error,
+            },
         );
         let focus = self.focus.clone();
         let context = Context::with_documents(&self.documents, focus.node)
@@ -1318,7 +1435,11 @@ impl<'a> TransformContext<'a> {
             .with_variables(&variables)
             .with_functions(&functions)
             .with_limits(EvalLimits::secure_defaults());
-        expression.evaluate(&context)
+        let value = expression.evaluate(&context);
+        match self.function_error.take() {
+            Some(error) if value.is_err() => Err(error),
+            _ => value,
+        }
     }
 
     /// Applies the leading `xsl:sort` children to a selected node list.
@@ -1491,7 +1612,10 @@ impl<'a> TransformContext<'a> {
             })
             .into_iter()
             .collect::<Vec<_>>();
-        self.evaluate_binding(&attributes, &binding.body, &binding.namespaces)
+        let previous_module = std::mem::replace(&mut self.module, binding.module);
+        let value = self.evaluate_binding(&attributes, &binding.body, &binding.namespaces);
+        self.module = previous_module;
+        value
     }
 
     fn runtime_value(&self, name: &ExpandedQName) -> Option<&RuntimeValue> {
@@ -1848,6 +1972,9 @@ impl XPathFunction for RuntimeFunction<'_> {
                                     | "element-available"
                                     | "key"
                                     | "format-number"
+                                    | "document"
+                                    | "generate-id"
+                                    | "unparsed-entity-uri"
                             ))
                 });
                 Ok(Value::Boolean(available))
@@ -1864,6 +1991,262 @@ impl XPathFunction for RuntimeFunction<'_> {
     }
 }
 
+/// XSLT 1.0 `document(object, node-set?)` (§12.1).
+struct DocumentFunction<'a> {
+    stylesheet: &'a Stylesheet,
+    allow_external_resources: bool,
+    documents: &'a TransformDocuments,
+    loader: &'a dyn ResourceLoader,
+    /// The module whose expression is running: string arguments resolve
+    /// against its base URI, and `document('')` is its tree.
+    module: usize,
+    error: &'a RefCell<Option<XsltError>>,
+}
+
+/// The node whose base URI a `document()` URI reference is resolved against.
+#[derive(Debug, Clone, Copy)]
+enum UriBase {
+    /// A node of this document (the source, or one `document()` loaded).
+    Document(DocId),
+    /// A node of this stylesheet module.
+    Module(usize),
+}
+
+impl XPathFunction for DocumentFunction<'_> {
+    fn arity(&self) -> Arity {
+        Arity::between(1, 2)
+    }
+
+    fn call(&self, context: &Context<'_>, args: Vec<Value>) -> Result<Value, XPathError> {
+        let explicit_base = match args.get(1) {
+            None => None,
+            // The base URI of the second argument's first node in document
+            // order. An empty second argument leaves no base URI, which XSLT
+            // 1.0 lets a processor recover from with an empty node-set.
+            Some(Value::NodeSet(nodes)) => match nodes.iter().min() {
+                Some(node) => Some(UriBase::Document(node.doc)),
+                None => return Ok(Value::NodeSet(Vec::new())),
+            },
+            Some(other) => {
+                return Err(XPathError::TypeError {
+                    context: "the second argument of document()".to_owned(),
+                    expected: "a node-set",
+                    found: other.type_name(),
+                })
+            }
+        };
+        let references = match &args[0] {
+            // Every node's string-value is a URI reference, resolved against
+            // that node's own base URI unless a second argument gives one.
+            Value::NodeSet(nodes) => nodes
+                .iter()
+                .map(|&node| {
+                    let href = Value::NodeSet(vec![node]).to_string(context.documents());
+                    (href, explicit_base.unwrap_or(UriBase::Document(node.doc)))
+                })
+                .collect::<Vec<_>>(),
+            other => vec![(
+                other.to_string(context.documents()),
+                explicit_base.unwrap_or(UriBase::Module(self.module)),
+            )],
+        };
+        let mut nodes = Vec::with_capacity(references.len());
+        for (href, base) in references {
+            context.charge_text(href.len())?;
+            match self.load(&href, base) {
+                Ok(Some(node)) => nodes.push(node),
+                Ok(None) => {}
+                Err(error) => {
+                    // `XPathError` cannot hold an `XsltError`, so park it for
+                    // `TransformContext::evaluate` and unwind with a stand-in
+                    // that is only seen if nothing collects the real error.
+                    let message = error.to_string();
+                    *self.error.borrow_mut() = Some(error);
+                    return Err(XPathError::UnknownFunction {
+                        name: format!("document (failed: {message})"),
+                    });
+                }
+            }
+        }
+        Ok(Value::node_set(nodes))
+    }
+}
+
+impl DocumentFunction<'_> {
+    /// Returns the node one URI reference names: a document's root, or the
+    /// element a `#fragment` names. `None` when the fragment names nothing.
+    fn load(&self, href: &str, base: UriBase) -> Result<Option<NodeRef>, XsltError> {
+        let (reference, fragment) = match href.split_once('#') {
+            Some((reference, fragment)) => (reference, Some(fragment)),
+            None => (href, None),
+        };
+        let doc = if reference.is_empty() {
+            // A same-document reference: `document('')` is the stylesheet
+            // module itself, `document(@href)` with an empty attribute is
+            // that attribute's own document. Nothing is loaded.
+            match base {
+                UriBase::Document(doc) => doc,
+                UriBase::Module(module) => self.module_document(module)?,
+            }
+        } else {
+            self.external_document(href, reference, base)?
+        };
+        let Some(fragment) = fragment else {
+            return Ok(Some(NodeRef::new(doc, NodeId::ROOT)));
+        };
+        // A bare-name fragment selects the element with that ID, as XPointer
+        // shorthand pointers do. Any other fragment syntax is not supported;
+        // XSLT 1.0 lets the processor recover with an empty node-set.
+        let document = self
+            .documents
+            .document(doc)
+            .ok_or_else(|| XsltError::Runtime(format!("document {doc:?} is not in the store")))?;
+        Ok(document
+            .element_by_id(fragment)
+            .map(|element| NodeRef::new(doc, element)))
+    }
+
+    /// The tree of stylesheet module `module`, added to the store the first
+    /// time `document('')` asks for it. It is a source document from then
+    /// on, so `xsl:strip-space` applies to it (§12.1).
+    fn module_document(&self, module: usize) -> Result<DocId, XsltError> {
+        let module_entry = self.stylesheet.modules.get(module).ok_or_else(|| {
+            XsltError::Runtime(format!("stylesheet module {module} does not exist"))
+        })?;
+        let key = match &module_entry.base_uri {
+            Some(uri) => DocumentKey::Uri(uri.clone()),
+            None => DocumentKey::Module(module),
+        };
+        if let Some(doc) = self.documents.find(&key) {
+            return Ok(doc);
+        }
+        let document = if self
+            .stylesheet
+            .space_rules
+            .iter()
+            .any(|rule| !rule.preserve)
+        {
+            Arc::new(strip_source_whitespace(
+                &module_entry.document,
+                &self.stylesheet.space_rules,
+            )?)
+        } else {
+            Arc::clone(&module_entry.document)
+        };
+        self.documents
+            .add(key, document, module_entry.base_uri.clone())
+    }
+
+    /// Loads (or finds in the cache) the document a non-empty URI reference
+    /// names. `href` is the reference as written, for error messages.
+    fn external_document(
+        &self,
+        href: &str,
+        reference: &str,
+        base: UriBase,
+    ) -> Result<DocId, XsltError> {
+        if !self.allow_external_resources {
+            return Err(XsltError::ExternalResourceDisabled(href.to_owned()));
+        }
+        let base_uri = match base {
+            UriBase::Document(doc) => self.documents.base_uri(doc),
+            UriBase::Module(module) => self
+                .stylesheet
+                .modules
+                .get(module)
+                .and_then(|module| module.base_uri.as_deref()),
+        };
+        let uri = self.loader.resolve(base_uri, reference)?;
+        // The reference had no fragment; drop any a host resolver added.
+        let uri = match uri.split_once('#') {
+            Some((without_fragment, _)) => without_fragment.to_owned(),
+            None => uri,
+        };
+        let key = DocumentKey::Uri(uri.clone());
+        if let Some(doc) = self.documents.find(&key) {
+            return Ok(doc);
+        }
+        let text = self.loader.load(&uri)?;
+        let mut document = parse_xml_text(&text)?;
+        if self
+            .stylesheet
+            .space_rules
+            .iter()
+            .any(|rule| !rule.preserve)
+        {
+            document = strip_source_whitespace(&document, &self.stylesheet.space_rules)?;
+        }
+        self.documents.add(key, Arc::new(document), Some(uri))
+    }
+}
+
+/// XSLT 1.0 `generate-id(node-set?)` (§12.4).
+struct GenerateIdFunction;
+
+impl XPathFunction for GenerateIdFunction {
+    fn arity(&self) -> Arity {
+        Arity::between(0, 1)
+    }
+
+    fn call(&self, context: &Context<'_>, args: Vec<Value>) -> Result<Value, XPathError> {
+        let node = match args.first() {
+            None => context.node(),
+            Some(Value::NodeSet(nodes)) => match nodes.iter().min() {
+                Some(&node) => node,
+                None => return Ok(Value::String(String::new())),
+            },
+            Some(other) => {
+                return Err(XPathError::TypeError {
+                    context: "the argument of generate-id()".to_owned(),
+                    expected: "a node-set",
+                    found: other.type_name(),
+                })
+            }
+        };
+        let id = generated_id(node);
+        context.charge_text(id.len())?;
+        Ok(Value::String(id))
+    }
+}
+
+/// The `generate-id()` value of `node`: an ASCII NCName built from its
+/// document and node numbers, so it is the same for the same node for the
+/// whole transformation and different for every other node, whatever its
+/// kind or document.
+fn generated_id(node: NodeRef) -> String {
+    format!("id-d{}-n{}", node.doc.0, node.node.0)
+}
+
+/// XSLT 1.0 `unparsed-entity-uri(string)` (§12.4).
+struct UnparsedEntityUriFunction<'a> {
+    documents: &'a TransformDocuments,
+}
+
+impl XPathFunction for UnparsedEntityUriFunction<'_> {
+    fn arity(&self) -> Arity {
+        Arity::exactly(1)
+    }
+
+    fn call(&self, context: &Context<'_>, args: Vec<Value>) -> Result<Value, XPathError> {
+        let name = args[0].to_string(context.documents());
+        let doc = context.node().doc;
+        let Some(system_id) = context.document().unparsed_entity_uri(&name) else {
+            return Ok(Value::String(String::new()));
+        };
+        // A relative system identifier is relative to the document that
+        // declared it. Without a base URI, or if it does not resolve, it
+        // stays as written.
+        let uri = match self.documents.base_uri(doc) {
+            Some(base) => {
+                resolve_relative_uri(Some(base), system_id).unwrap_or_else(|_| system_id.to_owned())
+            }
+            None => system_id.to_owned(),
+        };
+        context.charge_text(uri.len())?;
+        Ok(Value::String(uri))
+    }
+}
+
 struct XsltFunctions<'a> {
     current: RuntimeFunction<'a>,
     system_property: RuntimeFunction<'a>,
@@ -1871,6 +2254,9 @@ struct XsltFunctions<'a> {
     element_available: RuntimeFunction<'a>,
     key: KeyFunction<'a>,
     format_number: FormatNumberFunction<'a>,
+    document: DocumentFunction<'a>,
+    generate_id: GenerateIdFunction,
+    unparsed_entity_uri: UnparsedEntityUriFunction<'a>,
 }
 
 impl<'a> XsltFunctions<'a> {
@@ -1880,6 +2266,7 @@ impl<'a> XsltFunctions<'a> {
         keys: &'a [KeyDefinition],
         key_cache: &'a RefCell<KeyIndexCache>,
         decimal_formats: &'a [DecimalFormat],
+        document: DocumentFunction<'a>,
     ) -> Self {
         let function = |kind| RuntimeFunction {
             kind,
@@ -1900,6 +2287,11 @@ impl<'a> XsltFunctions<'a> {
                 namespaces,
                 decimal_formats,
             },
+            unparsed_entity_uri: UnparsedEntityUriFunction {
+                documents: document.documents,
+            },
+            document,
+            generate_id: GenerateIdFunction,
         }
     }
 }
@@ -1916,6 +2308,9 @@ impl FunctionResolver for XsltFunctions<'_> {
             "element-available" => Some(&self.element_available),
             "key" => Some(&self.key),
             "format-number" => Some(&self.format_number),
+            "document" => Some(&self.document),
+            "generate-id" => Some(&self.generate_id),
+            "unparsed-entity-uri" => Some(&self.unparsed_entity_uri),
             _ => CoreFunctions::find(name),
         }
     }
@@ -2138,7 +2533,7 @@ mod tests {
     use jits_xslt_tree::NodeId;
 
     use super::build_result_tree;
-    use crate::{EngineConfig, ResourceLoader, Stylesheet, XsltError};
+    use crate::{EngineConfig, ResourceLoader, Stylesheet, TransformOptions, XsltError};
 
     struct MemoryLoader {
         resources: HashMap<String, String>,
@@ -2156,7 +2551,7 @@ mod tests {
     fn eval_text(xsl: &str, xml: &str) -> String {
         let cfg = EngineConfig::secure_defaults();
         let sheet = Stylesheet::compile(xsl, &cfg).unwrap();
-        let tree = build_result_tree(&sheet, xml, &cfg).unwrap();
+        let tree = build_result_tree(&sheet, xml, &cfg, &TransformOptions::default()).unwrap();
         tree.document.string_value(NodeId::ROOT)
     }
 
@@ -2201,7 +2596,13 @@ mod tests {
             Some("https://example.test/main.xsl"),
         )
         .unwrap();
-        let tree = build_result_tree(&sheet, "<root><item>x</item></root>", &cfg).unwrap();
+        let tree = build_result_tree(
+            &sheet,
+            "<root><item>x</item></root>",
+            &cfg,
+            &TransformOptions::default(),
+        )
+        .unwrap();
         assert_eq!(tree.document.string_value(NodeId::ROOT), "([x])");
     }
 
@@ -2231,7 +2632,7 @@ mod tests {
         };
         let sheet = Stylesheet::compile(recurse, &cfg).unwrap();
         assert!(matches!(
-            build_result_tree(&sheet, "<root/>", &cfg),
+            build_result_tree(&sheet, "<root/>", &cfg, &TransformOptions::default()),
             Err(XsltError::RecursionLimitExceeded(12))
         ));
     }
@@ -2265,7 +2666,7 @@ mod tests {
         let cfg = EngineConfig::secure_defaults();
         let sheet = Stylesheet::compile(cyclic, &cfg).unwrap();
         assert!(matches!(
-            build_result_tree(&sheet, "<root/>", &cfg),
+            build_result_tree(&sheet, "<root/>", &cfg, &TransformOptions::default()),
             Err(XsltError::Runtime(_))
         ));
     }
@@ -2290,7 +2691,7 @@ mod tests {
         let cfg = EngineConfig::secure_defaults();
         let sheet = Stylesheet::compile(term, &cfg).unwrap();
         assert!(matches!(
-            build_result_tree(&sheet, "<root/>", &cfg),
+            build_result_tree(&sheet, "<root/>", &cfg, &TransformOptions::default()),
             Err(XsltError::Terminated(msg)) if msg == "stop"
         ));
     }

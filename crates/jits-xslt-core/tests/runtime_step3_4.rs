@@ -1,7 +1,7 @@
 //! Step 3.4 / Gate 3 TDD acceptance test matrix (ADR-0010).
 //!
-//! Each test starts `#[ignore]` and is enabled milestone-by-milestone as
-//! Milestones M1–M4 land in `jits-xslt-core`:
+//! Each test started `#[ignore]`; all 13 are enabled now that Milestones
+//! M1–M4 have landed in `jits-xslt-core`:
 //! - M1: `document("")` self-lookup & secure external-resource blocking
 //! - M2: `generate-id()` & `unparsed-entity-uri()`
 //! - M3: `xsl:namespace-alias` (prefixed, `#default`, import precedence)
@@ -29,7 +29,6 @@ fn corpus_path(file: &str) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "Step 3.4 M1: document()"]
 fn document_empty_string_reads_stylesheet_lookup_table_under_secure_defaults() {
     let xsl = r#"<xsl:stylesheet version="1.0"
         xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
@@ -51,7 +50,6 @@ fn document_empty_string_reads_stylesheet_lookup_table_under_secure_defaults() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M1: document()"]
 fn document_blocks_external_uri_when_external_resources_disabled() {
     let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="text"/>
@@ -72,7 +70,6 @@ fn document_blocks_external_uri_when_external_resources_disabled() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M1: document()"]
 fn document_empty_nodeset_argument_returns_empty_nodeset() {
     let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="text"/>
@@ -89,7 +86,6 @@ fn document_empty_nodeset_argument_returns_empty_nodeset() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "Step 3.4 M2: generate-id()"]
 fn generate_id_is_stable_unique_and_valid_ncname() {
     let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="text"/>
@@ -122,7 +118,6 @@ fn generate_id_is_stable_unique_and_valid_ncname() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M2: generate-id()"]
 fn generate_id_defaults_to_context_node_and_distinguishes_attributes() {
     let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="text"/>
@@ -135,7 +130,6 @@ fn generate_id_defaults_to_context_node_and_distinguishes_attributes() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M2: generate-id()"]
 fn generate_id_uses_first_node_in_document_order() {
     let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="text"/>
@@ -148,7 +142,6 @@ fn generate_id_uses_first_node_in_document_order() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M2: unparsed-entity-uri()"]
 fn unparsed_entity_uri_resolves_dtd_ndata_entities_and_missing_is_empty() {
     let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="text"/>
@@ -171,7 +164,6 @@ fn unparsed_entity_uri_resolves_dtd_ndata_entities_and_missing_is_empty() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "Step 3.4 M3: xsl:namespace-alias"]
 fn namespace_alias_generates_xslt_stylesheet_from_prefixed_alias() {
     let xsl = r#"<xsl:stylesheet version="1.0"
         xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
@@ -200,7 +192,6 @@ fn namespace_alias_generates_xslt_stylesheet_from_prefixed_alias() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M3: xsl:namespace-alias"]
 fn namespace_alias_supports_default_prefix_keyword() {
     let xsl = r##"<xsl:stylesheet version="1.0"
         xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
@@ -225,7 +216,6 @@ fn namespace_alias_supports_default_prefix_keyword() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M3: xsl:namespace-alias"]
 fn namespace_alias_rewrites_prefixed_literal_attributes() {
     let xsl = r#"<xsl:stylesheet version="1.0"
         xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
@@ -253,7 +243,6 @@ fn namespace_alias_rewrites_prefixed_literal_attributes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "Step 3.4 M4: HTML meta injection"]
 fn html_output_injects_content_type_meta_inside_head() {
     let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="html" encoding="UTF-8" indent="no"/>
@@ -277,7 +266,6 @@ fn html_output_injects_content_type_meta_inside_head() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M4: HTML meta injection"]
 fn rss2_corpus_stylesheet_emits_head_content_type_meta() {
     let xsl = fs::read_to_string(corpus_path("01-rss2-feed.xsl")).expect("read rss2 xsl");
     let xml = fs::read_to_string(corpus_path("01-rss2-feed.xml")).expect("read rss2 xml");
@@ -289,7 +277,6 @@ fn rss2_corpus_stylesheet_emits_head_content_type_meta() {
 }
 
 #[test]
-#[ignore = "Step 3.4 M4: output encodings"]
 fn xml_output_supports_iso_8859_1_and_us_ascii_encodings() {
     let xsl_ascii = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:output method="xml" encoding="US-ASCII" omit-xml-declaration="yes"/>
