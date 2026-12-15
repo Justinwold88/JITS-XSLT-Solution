@@ -20,6 +20,11 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
+try:
+    from lxml import etree as LXML_ET
+except ImportError:
+    LXML_ET = None
+
 W3C_CATALOG_NS = "http://www.w3.org/2012/10/xslt-test-catalog"
 W3C_NS = {"t": W3C_CATALOG_NS}
 
@@ -99,6 +104,49 @@ def _regex_flags(flag_str: str) -> int:
     if "x" in flag_str:
         flags |= re.VERBOSE
     return flags
+
+
+def _evaluate_xpath1_assert(expr: str, stdout: str) -> tuple[bool, str]:
+    """Conservatively evaluate a W3C <assert> XPath 1.0 expression using lxml.
+
+    Returns (passed, failure_reason). Rejects XPath 2.0/3.0 syntax or parse
+    failures cleanly without false positives.
+    """
+    if LXML_ET is None:
+        return False, "unsupported assertion: assert (lxml unavailable)"
+
+    expr_clean = expr.strip()
+    if not expr_clean:
+        return False, "empty assert expression"
+
+    body = _strip_bom_and_xml_decl(stdout).strip()
+    parser = LXML_ET.XMLParser(resolve_entities=False, no_network=True, recover=False)
+    try:
+        doc = LXML_ET.fromstring(body.encode("utf-8"), parser=parser)
+        tree = doc.getroottree()
+    except Exception:
+        # Try fragment wrapper for multi-root or text-only XML fragments.
+        try:
+            wrapped = f"{_WRAPPER_OPEN}{body}{_WRAPPER_CLOSE}".encode("utf-8")
+            doc = LXML_ET.fromstring(wrapped, parser=parser)
+            tree = doc.getroottree()
+        except Exception as exc:
+            return False, f"assert XML parse failed: {exc}"
+
+    try:
+        result = tree.xpath(expr_clean)
+    except Exception as exc:
+        return False, f"unsupported assert xpath: {exc}"
+
+    if isinstance(result, bool):
+        return (True, "") if result else (False, f"assert failed: {expr_clean}")
+    if isinstance(result, (int, float)):
+        return (True, "") if (result != 0 and result == result) else (False, f"assert failed: {expr_clean}")
+    if isinstance(result, (str, bytes)):
+        return (True, "") if len(result) > 0 else (False, f"assert failed: {expr_clean}")
+    if isinstance(result, list):
+        return (True, "") if len(result) > 0 else (False, f"assert failed: {expr_clean}")
+    return (True, "") if bool(result) else (False, f"assert failed: {expr_clean}")
 
 
 def evaluate_assertion(
@@ -194,6 +242,24 @@ def evaluate_assertion(
             return False, "serialization regex mismatch"
         except re.error as exc:
             return False, f"unsupported regex: {exc}"
+
+    if tag == "assert":
+        return _evaluate_xpath1_assert(assertion.text or "", stdout)
+
+    if tag == "assert-serialization":
+        expected_text = ""
+        if "file" in assertion.attrib:
+            exp_file = test_set_dir / assertion.attrib["file"]
+            if not exp_file.exists():
+                return False, f"missing expected file: {assertion.attrib['file']}"
+            expected_text = exp_file.read_text(encoding="utf-8", errors="replace")
+        elif assertion.text is not None:
+            expected_text = assertion.text
+        actual_norm = stdout.replace("\r\n", "\n")
+        expected_norm = expected_text.replace("\r\n", "\n")
+        if actual_norm == expected_norm or actual_norm.strip() == expected_norm.strip():
+            return True, ""
+        return False, "serialization mismatch"
 
     return False, f"unsupported assertion: {tag}"
 
