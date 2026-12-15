@@ -3,6 +3,7 @@ const siteToggle = document.getElementById("site-toggle");
 const siteRow = document.getElementById("site-row");
 const siteOriginLabel = document.getElementById("site-origin");
 const statusPill = document.getElementById("status-pill");
+const engineStatus = document.getElementById("engine-status");
 const externalPolicy = document.getElementById("external-policy");
 const managedBanner = document.getElementById("managed-banner");
 
@@ -26,13 +27,25 @@ async function init() {
     activeOrigin = null;
   }
 
-  const state = await chrome.runtime.sendMessage({
-    type: "JITS_GET_STATE",
-    origin: activeOrigin
-  });
+  const [state, engine] = await Promise.all([
+    chrome.runtime.sendMessage({
+      type: "JITS_GET_STATE",
+      origin: activeOrigin
+    }),
+    chrome.runtime.sendMessage({ type: "JITS_ENGINE_INFO" })
+  ]);
 
   globalToggle.checked = state.globalEnabled;
   renderStatus(state.effectiveEnabled);
+
+  if (engine?.loaded) {
+    engineStatus.textContent = `jits-xslt-wasm v${engine.version}`;
+  } else {
+    engineStatus.textContent = "jits-xslt-wasm (build needed)";
+    engineStatus.title =
+      engine?.reason || "Run ./scripts/build_extension_wasm.sh";
+  }
+
   externalPolicy.textContent = state.allowExternalResources
     ? "Allowed by policy"
     : "Disabled (secure default)";
@@ -63,7 +76,9 @@ globalToggle.addEventListener("change", async () => {
   const enabled = globalToggle.checked;
   await chrome.storage.local.set({ enabled });
   if (activeOrigin) {
-    const { siteOverrides = {} } = await chrome.storage.local.get({ siteOverrides: {} });
+    const { siteOverrides = {} } = await chrome.storage.local.get({
+      siteOverrides: {}
+    });
     delete siteOverrides[activeOrigin];
     await chrome.storage.local.set({ siteOverrides });
     siteToggle.checked = enabled;
@@ -74,7 +89,9 @@ globalToggle.addEventListener("change", async () => {
 
 siteToggle.addEventListener("change", async () => {
   if (!activeOrigin) return;
-  const { siteOverrides = {} } = await chrome.storage.local.get({ siteOverrides: {} });
+  const { siteOverrides = {} } = await chrome.storage.local.get({
+    siteOverrides: {}
+  });
   siteOverrides[activeOrigin] = siteToggle.checked;
   await chrome.storage.local.set({ siteOverrides });
   renderStatus(siteToggle.checked);
