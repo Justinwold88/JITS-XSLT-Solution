@@ -12,10 +12,13 @@ use jits_xslt_xpath::XPathError;
 
 mod avt;
 mod compile;
+mod decimal;
 mod eval;
+mod numbering;
 mod pattern;
 mod result;
 mod serialize;
+mod sort;
 mod uri;
 
 pub use avt::{parse_avt, AvtError, AvtPart};
