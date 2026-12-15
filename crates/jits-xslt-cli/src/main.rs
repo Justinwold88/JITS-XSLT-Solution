@@ -1,6 +1,8 @@
-//! `jits-xslt` — `xsltproc`-style command-line front end for `JITS-XSLT-Solution`.
+//! `jits-xslt` — `xsltproc`-style command-line front end and static XML/XSLT security scanner.
 
 #![forbid(unsafe_code)]
+
+mod scan;
 
 use std::env;
 use std::fs;
@@ -10,6 +12,8 @@ use std::process::ExitCode;
 use jits_xslt_core::{
     EngineConfig, NoopResourceLoader, ResourceLoader, Stylesheet, TransformOptions, XsltError,
 };
+
+use crate::scan::{scan_paths, FailThreshold, OutputFormat};
 
 struct CliArgs {
     stylesheet: PathBuf,
@@ -112,13 +116,19 @@ const fn hex_digit(byte: u8) -> Option<u8> {
 fn print_usage() {
     println!("jits-xslt {}", env!("CARGO_PKG_VERSION"));
     println!("Usage: jits-xslt [OPTIONS] <stylesheet.xsl> <input.xml>");
+    println!("       jits-xslt scan [SCAN_OPTIONS] <path>...");
     println!("       jits-xslt --help | --version");
     println!();
-    println!("Options:");
+    println!("Transform Options:");
     println!("  --stringparam <name> <value>  Bind a top-level string parameter (repeatable)");
     println!("  -o, --output <path>           Write serialized bytes to a file");
     println!("  --allow-external-resources    Allow local file:// xsl:include/import/document()");
     println!("  --max-output-bytes <bytes>    Override maximum output size (default: 33554432)");
+    println!();
+    println!("Scan Options:");
+    println!("  --format <text|sarif>         Output format (default: text)");
+    println!("  -o, --output <path>           Write scan report to a file");
+    println!("  --fail-on <none|error|warning|note>  Exit non-zero at severity (default: error)");
 }
 
 fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
@@ -193,9 +203,82 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     }))
 }
 
-fn run(args: &[String]) -> Result<String, String> {
+fn run_scan(args: &[String]) -> Result<(String, bool), String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return Ok((String::new(), false));
+    }
+
+    let mut format = OutputFormat::Text;
+    let mut output: Option<PathBuf> = None;
+    let mut fail_on = FailThreshold::Error;
+    let mut targets: Vec<PathBuf> = Vec::new();
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--format" => {
+                if idx + 1 >= args.len() {
+                    return Err("--format requires <text|sarif>".to_owned());
+                }
+                format = OutputFormat::parse(&args[idx + 1])?;
+                idx += 2;
+            }
+            "-o" | "--output" => {
+                if idx + 1 >= args.len() {
+                    return Err("--output requires a file path".to_owned());
+                }
+                output = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--fail-on" => {
+                if idx + 1 >= args.len() {
+                    return Err("--fail-on requires <none|error|warning|note>".to_owned());
+                }
+                fail_on = FailThreshold::parse(&args[idx + 1])?;
+                idx += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown scan option '{flag}'"));
+            }
+            path => {
+                targets.push(PathBuf::from(path));
+                idx += 1;
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        targets.push(PathBuf::from("."));
+    }
+
+    let report = scan_paths(&targets)?;
+    let rendered = match format {
+        OutputFormat::Text => report.format_text(),
+        OutputFormat::Sarif => report.format_sarif(),
+    };
+    let should_fail = report.should_fail(fail_on);
+
+    if let Some(out_path) = &output {
+        fs::write(out_path, rendered.as_bytes()).map_err(|err| {
+            format!(
+                "failed to write scan output '{}': {err}",
+                out_path.display()
+            )
+        })?;
+        return Ok((String::new(), should_fail));
+    }
+
+    Ok((rendered, should_fail))
+}
+
+fn run(args: &[String]) -> Result<(String, bool), String> {
+    if args.first().is_some_and(|a| a == "scan") {
+        return run_scan(&args[1..]);
+    }
+
     let Some(cli) = parse_args(args)? else {
-        return Ok(String::new());
+        return Ok((String::new(), false));
     };
 
     let xsl = fs::read_to_string(&cli.stylesheet).map_err(|err| {
@@ -240,22 +323,27 @@ fn run(args: &[String]) -> Result<String, String> {
             .map_err(|err| err.to_string())?;
         fs::write(out_path, bytes)
             .map_err(|err| format!("failed to write output '{}': {err}", out_path.display()))?;
-        Ok(String::new())
+        Ok((String::new(), false))
     } else {
-        stylesheet
+        let text = stylesheet
             .transform_with_options(&xml, &options)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        Ok((text, false))
     }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match run(&args) {
-        Ok(output) => {
+        Ok((output, should_fail)) => {
             if !output.is_empty() {
                 print!("{output}");
             }
-            ExitCode::SUCCESS
+            if should_fail {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(err) => {
             eprintln!("jits-xslt: {err}");
@@ -316,5 +404,22 @@ mod tests {
             PathBuf::from("/tmp/my folder/test.xml")
         );
         assert!(file_uri_to_path("https://example.org/a.xml").is_err());
+    }
+
+    #[test]
+    fn scan_subcommand_runs_on_security_fixtures() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/security/xml");
+        let args = vec![
+            "scan".to_owned(),
+            "--format".to_owned(),
+            "sarif".to_owned(),
+            "--fail-on".to_owned(),
+            "none".to_owned(),
+            fixtures.to_string_lossy().into_owned(),
+        ];
+        let (out, should_fail) = run(&args).expect("scan should succeed");
+        assert!(!should_fail);
+        assert!(out.contains("\"version\": \"2.1.0\""));
+        assert!(out.contains("JITS-SEC-001"));
     }
 }
