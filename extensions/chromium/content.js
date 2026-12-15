@@ -7,22 +7,33 @@
     return;
   }
 
-  let stylesheetHref = null;
-  for (const node of document.childNodes) {
-    if (
-      node.nodeType === Node.PROCESSING_INSTRUCTION_NODE &&
-      node.target === "xml-stylesheet"
-    ) {
-      const match = /href\s*=\s*["']([^"']+)["']/i.exec(node.data || "");
-      if (match) {
-        stylesheetHref = match[1];
-        break;
+  function findStylesheetHrefInNodes(nodes) {
+    if (!nodes) return null;
+    for (const node of nodes) {
+      if (
+        node.nodeType === Node.PROCESSING_INSTRUCTION_NODE &&
+        node.target === "xml-stylesheet"
+      ) {
+        const match = /href\s*=\s*["']([^"']+)["']/i.exec(node.data || "");
+        if (match) {
+          return match[1];
+        }
       }
     }
+    return null;
   }
 
-  if (!stylesheetHref) {
-    return;
+  function findStylesheetHrefInRawXml(xmlText) {
+    const piRegex = /<\?xml-stylesheet\b([\s\S]*?)\?>/gi;
+    let piMatch;
+    while ((piMatch = piRegex.exec(xmlText)) !== null) {
+      const attrs = piMatch[1];
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
+      if (hrefMatch) {
+        return hrefMatch[1] || hrefMatch[2];
+      }
+    }
+    return null;
   }
 
   function looksLikeXml(output) {
@@ -53,45 +64,63 @@
   }
 
   async function runTransform(state) {
-    let resolvedUrl;
     try {
-      resolvedUrl = new URL(stylesheetHref, window.location.href);
-    } catch (err) {
-      window.__JITS_XSLT_RESULT__ = {
-        status: "error",
-        error: `Invalid stylesheet URL: ${err.message}`
-      };
-      return;
-    }
-
-    const sameOrigin = resolvedUrl.origin === window.location.origin;
-    if (!sameOrigin && !state.allowExternalResources) {
-      window.__JITS_XSLT_RESULT__ = {
-        status: "blocked",
-        stylesheetHref: resolvedUrl.href,
-        error: "Cross-origin stylesheet blocked by secure default policy."
-      };
-      return;
-    }
-
-    try {
-      const [xmlResp, xslResp] = await Promise.all([
-        fetch(window.location.href, { credentials: "same-origin" }),
-        fetch(resolvedUrl.href, {
-          credentials: sameOrigin ? "same-origin" : "omit"
-        })
-      ]);
-
-      if (!xmlResp.ok || !xslResp.ok) {
+      const xmlResp = await fetch(window.location.href, {
+        credentials: "same-origin"
+      });
+      if (!xmlResp.ok) {
         window.__JITS_XSLT_RESULT__ = {
           status: "error",
-          stylesheetHref: resolvedUrl.href,
-          error: `Fetch failed (xml=${xmlResp.status}, xsl=${xslResp.status})`
+          error: `XML fetch failed (${xmlResp.status})`
+        };
+        return;
+      }
+      const xml = await xmlResp.text();
+
+      const viewerSource = document.getElementById("webkit-xml-viewer-source-xml");
+      const stylesheetHref =
+        findStylesheetHrefInNodes(document.childNodes) ||
+        findStylesheetHrefInNodes(viewerSource?.childNodes) ||
+        findStylesheetHrefInRawXml(xml);
+
+      if (!stylesheetHref) {
+        return;
+      }
+
+      let resolvedUrl;
+      try {
+        resolvedUrl = new URL(stylesheetHref, window.location.href);
+      } catch (err) {
+        window.__JITS_XSLT_RESULT__ = {
+          status: "error",
+          error: `Invalid stylesheet URL: ${err.message}`
         };
         return;
       }
 
-      const [xml, xsl] = await Promise.all([xmlResp.text(), xslResp.text()]);
+      const sameOrigin = resolvedUrl.origin === window.location.origin;
+      if (!sameOrigin && !state.allowExternalResources) {
+        window.__JITS_XSLT_RESULT__ = {
+          status: "blocked",
+          stylesheetHref: resolvedUrl.href,
+          error: "Cross-origin stylesheet blocked by secure default policy."
+        };
+        return;
+      }
+
+      const xslResp = await fetch(resolvedUrl.href, {
+        credentials: sameOrigin ? "same-origin" : "omit"
+      });
+      if (!xslResp.ok) {
+        window.__JITS_XSLT_RESULT__ = {
+          status: "error",
+          stylesheetHref: resolvedUrl.href,
+          error: `Stylesheet fetch failed (${xslResp.status})`
+        };
+        return;
+      }
+
+      const xsl = await xslResp.text();
       const result = await chrome.runtime.sendMessage({
         type: "JITS_TRANSFORM",
         origin: window.location.origin,
@@ -118,7 +147,6 @@
     } catch (err) {
       window.__JITS_XSLT_RESULT__ = {
         status: "error",
-        stylesheetHref: resolvedUrl.href,
         error: err?.message || String(err)
       };
     }
