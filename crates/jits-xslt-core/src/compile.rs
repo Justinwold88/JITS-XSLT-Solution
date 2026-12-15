@@ -41,6 +41,54 @@ impl ExpandedQName {
     }
 }
 
+/// The serialization method selected by an explicit `xsl:output/@method`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputMethod {
+    /// XSLT 1.0 XML output method.
+    Xml,
+    /// XSLT 1.0 HTML output method.
+    Html,
+    /// XSLT 1.0 text output method.
+    Text,
+    /// A namespace-qualified method whose behavior is host-defined.
+    Other(ExpandedQName),
+}
+
+/// Merged values from every `xsl:output` declaration in the stylesheet tree.
+///
+/// Unspecified values remain `None`; method auto-detection and method-specific
+/// defaults are applied by the serializer after the result tree is available.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputProfile {
+    /// Explicit output method, or `None` for result-tree auto-detection.
+    pub method: Option<OutputMethod>,
+    /// Requested output method version.
+    pub version: Option<String>,
+    /// Requested output encoding.
+    pub encoding: Option<String>,
+    /// Whether to omit the XML declaration.
+    pub omit_xml_declaration: Option<bool>,
+    /// Requested standalone declaration value.
+    pub standalone: Option<bool>,
+    /// Public identifier for a document type declaration.
+    pub doctype_public: Option<String>,
+    /// System identifier for a document type declaration.
+    pub doctype_system: Option<String>,
+    /// Whether the serializer may add indentation whitespace.
+    pub indent: Option<bool>,
+    /// Requested media type.
+    pub media_type: Option<String>,
+    /// Expanded names whose text children should be serialized as CDATA.
+    pub cdata_section_elements: Vec<ExpandedQName>,
+}
+
+#[derive(Debug, Clone)]
+struct OutputDeclaration {
+    import_precedence: u64,
+    document_order: u64,
+    profile: OutputProfile,
+}
+
 /// A parsed XPath expression, or syntax retained for forward-compatible
 /// evaluation if the XPath grammar is not supported by this processor.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,11 +222,12 @@ pub struct TemplateRule {
     pub body: Vec<TemplateNode>,
 }
 
-/// A compiled XSLT 1.0 stylesheet. Transformation execution remains a later phase.
+/// A compiled XSLT 1.0 stylesheet and its runtime execution plan.
 #[derive(Debug)]
 pub struct Stylesheet {
     config: EngineConfig,
     template_rules: Vec<TemplateRule>,
+    output_profile: OutputProfile,
 }
 
 impl Stylesheet {
@@ -202,6 +251,8 @@ impl Stylesheet {
             next_precedence: 0,
             next_document_order: 0,
             template_rules: Vec::new(),
+            output_declarations: Vec::new(),
+            next_output_order: 0,
         };
         let root = document.document_element().ok_or_else(|| {
             XsltError::Compile("stylesheet document has no document element".to_owned())
@@ -216,6 +267,7 @@ impl Stylesheet {
         Ok(Self {
             config: config.clone(),
             template_rules: compiler.template_rules,
+            output_profile: merge_output_profile(compiler.output_declarations),
         })
     }
 
@@ -223,6 +275,12 @@ impl Stylesheet {
     #[must_use]
     pub fn template_rules(&self) -> &[TemplateRule] {
         &self.template_rules
+    }
+
+    /// Returns the effective merged `xsl:output` profile.
+    #[must_use]
+    pub fn output_profile(&self) -> &OutputProfile {
+        &self.output_profile
     }
 
     /// Returns a mode's matchable rules in conflict-resolution order:
@@ -244,8 +302,14 @@ impl Stylesheet {
         rules
     }
 
-    /// Transforms an XML document string. Runtime execution lands in Step 3.2.
+    /// Transforms an XML document string as UTF-8.
     pub fn transform(&self, xml: &str) -> Result<String, XsltError> {
+        String::from_utf8(self.transform_to_bytes(xml)?)
+            .map_err(|error| XsltError::Serialization(error.to_string()))
+    }
+
+    /// Transforms an XML document string into serialized bytes.
+    pub fn transform_to_bytes(&self, xml: &str) -> Result<Vec<u8>, XsltError> {
         let _ = (xml, &self.config);
         Err(XsltError::NotImplemented)
     }
@@ -280,6 +344,8 @@ struct Compiler<'a> {
     next_precedence: u64,
     next_document_order: u64,
     template_rules: Vec<TemplateRule>,
+    output_declarations: Vec<OutputDeclaration>,
+    next_output_order: u64,
 }
 
 impl Compiler<'_> {
@@ -358,6 +424,8 @@ impl Compiler<'_> {
                 precedence,
                 &mut self.next_document_order,
                 &mut self.template_rules,
+                &mut self.output_declarations,
+                &mut self.next_output_order,
             )?;
         }
         Ok(())
@@ -477,6 +545,7 @@ impl Compiler<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_top_level_node(
     document: &Document,
     node: NodeId,
@@ -484,6 +553,8 @@ fn compile_top_level_node(
     precedence: u64,
     next_document_order: &mut u64,
     rules: &mut Vec<TemplateRule>,
+    output_declarations: &mut Vec<OutputDeclaration>,
+    next_output_order: &mut u64,
 ) -> Result<(), XsltError> {
     if document.kind(node) != NodeKind::Element {
         return Ok(());
@@ -521,6 +592,17 @@ fn compile_top_level_node(
     }
 
     validate_instruction_attributes(document, node, local, forwards_compatible)?;
+    if local == "output" {
+        let profile = parse_output_profile(document, node, forwards_compatible)?;
+        output_declarations.push(OutputDeclaration {
+            import_precedence: precedence,
+            document_order: *next_output_order,
+            profile,
+        });
+        *next_output_order = next_output_order.saturating_add(1);
+        return Ok(());
+    }
+
     validate_required_attributes(document, node, local)?;
     validate_expression_attributes(document, node, local, forwards_compatible)?;
     for child in element_children(document, node) {
@@ -528,6 +610,155 @@ fn compile_top_level_node(
         let _ = compile_element(document, child, forwards_compatible)?;
     }
     Ok(())
+}
+
+fn parse_output_profile(
+    document: &Document,
+    node: NodeId,
+    forwards_compatible: bool,
+) -> Result<OutputProfile, XsltError> {
+    let mut profile = OutputProfile::default();
+
+    if let Some(value) = attribute(document, node, "method") {
+        match parse_output_method(document, node, &value) {
+            Ok(method) => profile.method = Some(method),
+            Err(_error) if forwards_compatible => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    profile.version = attribute(document, node, "version");
+    profile.encoding = attribute(document, node, "encoding");
+    profile.doctype_public = attribute(document, node, "doctype-public");
+    profile.doctype_system = attribute(document, node, "doctype-system");
+    profile.media_type = attribute(document, node, "media-type");
+    profile.omit_xml_declaration =
+        parse_output_yes_no(document, node, "omit-xml-declaration", forwards_compatible)?;
+    profile.standalone = parse_output_yes_no(document, node, "standalone", forwards_compatible)?;
+    profile.indent = parse_output_yes_no(document, node, "indent", forwards_compatible)?;
+
+    if let Some(value) = attribute(document, node, "cdata-section-elements") {
+        let names = parse_cdata_section_names(document, node, &value);
+        match names {
+            Ok(names) => profile.cdata_section_elements = names,
+            Err(_error) if forwards_compatible => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(profile)
+}
+
+fn parse_output_method(
+    document: &Document,
+    node: NodeId,
+    value: &str,
+) -> Result<OutputMethod, XsltError> {
+    let name = resolve_qname(document, node, value, "xsl:output method")?;
+    if name.namespace.is_some() {
+        return Ok(OutputMethod::Other(name));
+    }
+    match name.local.as_str() {
+        "xml" => Ok(OutputMethod::Xml),
+        "html" => Ok(OutputMethod::Html),
+        "text" => Ok(OutputMethod::Text),
+        _ => Err(XsltError::Compile(format!(
+            "unprefixed xsl:output method must be `xml`, `html`, or `text`, found `{value}`"
+        ))),
+    }
+}
+
+fn parse_output_yes_no(
+    document: &Document,
+    node: NodeId,
+    name: &str,
+    forwards_compatible: bool,
+) -> Result<Option<bool>, XsltError> {
+    let Some(value) = attribute(document, node, name) else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        "yes" => Ok(Some(true)),
+        "no" => Ok(Some(false)),
+        _ if forwards_compatible => Ok(None),
+        _ => Err(XsltError::Compile(format!(
+            "xsl:output `{name}` must be `yes` or `no`, found `{value}`"
+        ))),
+    }
+}
+
+fn parse_cdata_section_names(
+    document: &Document,
+    node: NodeId,
+    value: &str,
+) -> Result<Vec<ExpandedQName>, XsltError> {
+    let mut names = Vec::new();
+    for token in value.split([' ', '\t', '\r', '\n']) {
+        if token.is_empty() {
+            continue;
+        }
+        let name = resolve_qname(document, node, token, "xsl:output cdata-section-elements")?;
+        let name = if name.namespace.is_none() {
+            let mut default_namespace = None;
+            for namespace in document.namespaces(node) {
+                if document.local_name(namespace).is_empty() {
+                    default_namespace = Some(document.value(namespace).to_owned());
+                    break;
+                }
+            }
+            match default_namespace {
+                Some(namespace) => ExpandedQName::with_namespace(namespace, name.local),
+                None => name,
+            }
+        } else {
+            name
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+fn merge_output_profile(mut declarations: Vec<OutputDeclaration>) -> OutputProfile {
+    declarations
+        .sort_by_key(|declaration| (declaration.import_precedence, declaration.document_order));
+    let mut merged = OutputProfile::default();
+    for declaration in declarations {
+        let profile = declaration.profile;
+        if profile.method.is_some() {
+            merged.method = profile.method;
+        }
+        if profile.version.is_some() {
+            merged.version = profile.version;
+        }
+        if profile.encoding.is_some() {
+            merged.encoding = profile.encoding;
+        }
+        if profile.omit_xml_declaration.is_some() {
+            merged.omit_xml_declaration = profile.omit_xml_declaration;
+        }
+        if profile.standalone.is_some() {
+            merged.standalone = profile.standalone;
+        }
+        if profile.doctype_public.is_some() {
+            merged.doctype_public = profile.doctype_public;
+        }
+        if profile.doctype_system.is_some() {
+            merged.doctype_system = profile.doctype_system;
+        }
+        if profile.indent.is_some() {
+            merged.indent = profile.indent;
+        }
+        if profile.media_type.is_some() {
+            merged.media_type = profile.media_type;
+        }
+        for name in profile.cdata_section_elements {
+            if !merged.cdata_section_elements.contains(&name) {
+                merged.cdata_section_elements.push(name);
+            }
+        }
+    }
+    merged
 }
 
 fn compile_template(
@@ -1114,7 +1345,7 @@ fn stylesheet_root(document: &Document, root: NodeId) -> Result<RootInfo, XsltEr
 
 fn version_is_forward_compatible(version: &str) -> bool {
     match version.trim().parse::<f64>() {
-        Ok(number) => number != 1.0,
+        Ok(number) => number > 1.0,
         Err(_) => true,
     }
 }
@@ -1223,7 +1454,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        CompiledAttributeValue, CompiledExpression, ExpandedQName, Stylesheet, TemplateNode,
+        CompiledAttributeValue, CompiledExpression, ExpandedQName, OutputMethod, OutputProfile,
+        Stylesheet, TemplateNode,
     };
     use crate::{EngineConfig, ResourceLoader, XsltError};
 
@@ -1539,5 +1771,74 @@ mod tests {
             ),
             Err(XsltError::Compile(_))
         ));
+    }
+
+    #[test]
+    fn output_profile_defaults_when_no_output_declaration_is_present() {
+        let source =
+            "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'/>";
+        let stylesheet = Stylesheet::compile(source, &EngineConfig::default()).unwrap();
+        let profile = stylesheet.output_profile();
+        assert_eq!(profile.method, None);
+        assert!(profile.cdata_section_elements.is_empty());
+        assert_eq!(profile, &OutputProfile::default());
+    }
+
+    #[test]
+    fn output_scalars_merge_by_import_precedence_and_document_order() {
+        let imported = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:output method='text' encoding='UTF-8' doctype-system='imported.dtd'/></xsl:stylesheet>";
+        let loader = MemoryLoader {
+            resources: HashMap::from([(
+                "https://example.test/base.xsl".to_owned(),
+                imported.to_owned(),
+            )]),
+        };
+        let main = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:import href='base.xsl'/><xsl:output method='html' encoding='UTF-16' media-type='first/type'/><xsl:output method='xml' media-type='last/type'/></xsl:stylesheet>";
+        let stylesheet = Stylesheet::compile_with_loader(
+            main,
+            &config_with_external_resources(),
+            &loader,
+            Some("https://example.test/main.xsl"),
+        )
+        .unwrap();
+        let profile = stylesheet.output_profile();
+        assert_eq!(profile.method, Some(OutputMethod::Xml));
+        assert_eq!(profile.encoding.as_deref(), Some("UTF-16"));
+        assert_eq!(profile.media_type.as_deref(), Some("last/type"));
+        assert_eq!(profile.doctype_system.as_deref(), Some("imported.dtd"));
+    }
+
+    #[test]
+    fn output_cdata_names_are_expanded_per_declaration_and_unioned() {
+        let imported = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:old='urn:shared' xmlns:imp='urn:imported' xmlns='urn:import-default'><xsl:output cdata-section-elements='old:shared imp:from-import local'/></xsl:stylesheet>";
+        let loader = MemoryLoader {
+            resources: HashMap::from([(
+                "https://example.test/base.xsl".to_owned(),
+                imported.to_owned(),
+            )]),
+        };
+        let main = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:new='urn:shared' xmlns:app='urn:application'><xsl:import href='base.xsl'/><xsl:output cdata-section-elements='new:shared app:from-main'/></xsl:stylesheet>";
+        let stylesheet = Stylesheet::compile_with_loader(
+            main,
+            &config_with_external_resources(),
+            &loader,
+            Some("https://example.test/main.xsl"),
+        )
+        .unwrap();
+        let names = &stylesheet.output_profile().cdata_section_elements;
+        assert_eq!(names.len(), 4);
+        assert!(names.contains(&ExpandedQName::with_namespace("urn:shared", "shared")));
+        assert!(names.contains(&ExpandedQName::with_namespace(
+            "urn:imported",
+            "from-import"
+        )));
+        assert!(names.contains(&ExpandedQName::with_namespace(
+            "urn:import-default",
+            "local"
+        )));
+        assert!(names.contains(&ExpandedQName::with_namespace(
+            "urn:application",
+            "from-main"
+        )));
     }
 }

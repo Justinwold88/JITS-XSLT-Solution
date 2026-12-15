@@ -18,7 +18,7 @@ mod uri;
 pub use avt::{parse_avt, AvtError, AvtPart};
 pub use compile::{
     CompiledAttribute, CompiledAttributeValue, CompiledAvtPart, CompiledExpression, ExpandedQName,
-    Stylesheet, TemplateNode, TemplateRule,
+    OutputMethod, OutputProfile, Stylesheet, TemplateNode, TemplateRule,
 };
 pub use pattern::{KeyPatternResolver, Pattern, PatternBranch, PatternError};
 pub use uri::{resolve_relative_uri, UriError};
@@ -82,6 +82,16 @@ impl ResourceLoader for NoopResourceLoader {
 pub enum XsltError {
     /// Placeholder error until runtime transformation lands in Step 3.2.
     NotImplemented,
+    /// Runtime transformation failed.
+    Runtime(String),
+    /// Output serialization failed.
+    Serialization(String),
+    /// The configured template recursion limit was exceeded.
+    RecursionLimitExceeded(usize),
+    /// The configured serialized output limit was exceeded.
+    OutputLimitExceeded(usize),
+    /// Transformation terminated by an `xsl:message` with `terminate="yes"`.
+    Terminated(String),
     /// External resource loading was attempted while disabled.
     ExternalResourceDisabled(String),
     /// Invalid stylesheet structure or URI handling during compilation.
@@ -102,6 +112,15 @@ impl fmt::Display for XsltError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotImplemented => write!(f, "XSLT 1.0 execution is not yet implemented"),
+            Self::Runtime(message) => write!(f, "XSLT runtime error: {message}"),
+            Self::Serialization(message) => write!(f, "XSLT serialization error: {message}"),
+            Self::RecursionLimitExceeded(limit) => {
+                write!(f, "XSLT template recursion limit exceeded: {limit}")
+            }
+            Self::OutputLimitExceeded(limit) => {
+                write!(f, "XSLT output limit exceeded: {limit} bytes")
+            }
+            Self::Terminated(message) => write!(f, "XSLT transformation terminated: {message}"),
             Self::ExternalResourceDisabled(uri) => {
                 write!(f, "external resource loading is disabled for URI: {uri}")
             }
