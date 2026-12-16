@@ -903,7 +903,9 @@ impl<'a> TransformContext<'a> {
         let expression = expression_attribute(attributes, "select")
             .ok_or_else(|| XsltError::Runtime("xsl:copy-of has no select expression".to_owned()))?;
         if let Some(name) = simple_variable_reference(expression.source(), namespaces)? {
-            self.ensure_global(&name)?;
+            if self.runtime_value(&name).is_none() {
+                self.ensure_global(&name)?;
+            }
             if let Some(RuntimeValue::ResultTreeFragment { document, .. }) =
                 self.runtime_value(&name)
             {
@@ -1008,7 +1010,12 @@ impl<'a> TransformContext<'a> {
                 self.append_attribute_set(dependency, active, output)?;
             }
             let previous_module = std::mem::replace(&mut self.module, set.module);
+            // XSLT 1.0 section 7.1.4: an attribute set sees only top-level
+            // variables and parameters, never the variables of the template
+            // that uses it. The focus stays the template's current node.
+            let previous_scopes = std::mem::take(&mut self.scopes);
             let appended = self.append_attribute_set_body(&set, output);
+            self.scopes = previous_scopes;
             self.module = previous_module;
             appended?;
         }
@@ -1739,7 +1746,9 @@ impl<'a> TransformContext<'a> {
     }
 
     fn ensure_global(&mut self, name: &ExpandedQName) -> Result<(), XsltError> {
-        if self.runtime_value(name).is_some() {
+        // Check the globals alone: a local variable with the same name must
+        // not stop the global from being evaluated.
+        if self.global_values.contains_key(name) {
             return Ok(());
         }
         if !self.resolving_globals.insert(name.clone()) {
@@ -1780,8 +1789,23 @@ impl<'a> TransformContext<'a> {
             })
             .into_iter()
             .collect::<Vec<_>>();
+        // XSLT 1.0 section 11.4: a top-level binding is evaluated with the
+        // source document's root as the current node, position and size 1,
+        // and no local variables in scope, whichever template first needed
+        // its value. Everything is restored before returning, even on error.
+        let root = NodeRef::primary(NodeId::ROOT);
         let previous_module = std::mem::replace(&mut self.module, binding.module);
+        let previous_scopes = std::mem::take(&mut self.scopes);
+        let previous_current = std::mem::replace(&mut self.current_node, root);
+        let previous_node = std::mem::replace(&mut self.focus.node, root);
+        let previous_position = std::mem::replace(&mut self.focus.position, 1);
+        let previous_size = std::mem::replace(&mut self.focus.size, 1);
         let value = self.evaluate_binding(&attributes, &binding.body, &binding.namespaces);
+        self.focus.size = previous_size;
+        self.focus.position = previous_position;
+        self.focus.node = previous_node;
+        self.current_node = previous_current;
+        self.scopes = previous_scopes;
         self.module = previous_module;
         value
     }
