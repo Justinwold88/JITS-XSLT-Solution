@@ -1,6 +1,6 @@
 {
   "name": "jits-xslt-solution",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Memory-safe, zero-C XSLT 1.0 + XPath 1.0 WebAssembly XSLTProcessor polyfill and async resource preloader.",
   "type": "module",
   "main": "./src/index.js",

@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cli-and-c-api:
+    name: Build CLI & C API (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ""
+            lib_glob: "libjits_xslt_c.*"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin_ext: ""
+            lib_glob: "libjits_xslt_c.*"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_ext: ".exe"
+            lib_glob: "jits_xslt_c.*"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI
+        run: cargo build --release -p jits-xslt-cli
+      - name: Build release C API
+        run: cargo build --release --manifest-path crates/jits-xslt-c/Cargo.toml
+      - name: Package CLI and C API archives
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
+          fi
+          mkdir -p dist/cli-stage dist/c-api-stage/include dist/c-api-stage/lib
+          cp "target/release/jits-xslt${{ matrix.bin_ext }}" dist/cli-stage/
+          cp README.md LICENSE-MIT LICENSE-APACHE dist/cli-stage/
+          cp crates/jits-xslt-c/include/jits_xslt.h dist/c-api-stage/include/
+          cp crates/jits-xslt-c/target/release/${{ matrix.lib_glob }} dist/c-api-stage/lib/
+          cp LICENSE-MIT LICENSE-APACHE dist/c-api-stage/
+          if [[ "${{ matrix.archive }}" == "tar.gz" ]]; then
+            tar -czf "dist/jits-xslt-cli-v${VERSION}-${{ matrix.target }}.tar.gz" -C dist/cli-stage .
+            tar -czf "dist/jits-xslt-c-api-v${VERSION}-${{ matrix.target }}.tar.gz" -C dist/c-api-stage .
+          else
+            python3 - "$VERSION" "${{ matrix.target }}" << 'PYEOF'
+          import os, sys, zipfile
+          ver, tgt = sys.argv[1], sys.argv[2]
+          for name, src in [
+              (f"dist/jits-xslt-cli-v{ver}-{tgt}.zip", "dist/cli-stage"),
+              (f"dist/jits-xslt-c-api-v{ver}-{tgt}.zip", "dist/c-api-stage"),
+          ]:
+              with zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED) as zf:
+                  for r, _, fs in os.walk(src):
+                      for f in sorted(fs):
+                          p = os.path.join(r, f)
+                          zf.write(p, os.path.relpath(p, src))
+          PYEOF
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.target }}
+          path: |
+            dist/jits-xslt-cli-*
+            dist/jits-xslt-c-api-*
+
+  wasm-extension-npm:
+    name: Build WASM Extension ZIP & npm Tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install binaryen (wasm-opt) and wasm-bindgen-cli
+        run: |
+          sudo apt-get update && sudo apt-get install -y binaryen
+          WB_VER="$(python3 -c "import re; m=re.search(r'name = \"wasm-bindgen\"\nversion = \"([^\"]+)\"', open('Cargo.lock').read()); print(m.group(1))")"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C /tmp
+          echo "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: Package Chrome/Edge MV3 extension ZIP
+        run: ./scripts/package_extension.sh
+      - name: Build, test, and pack npm polyfill tarball
+        run: |
+          cd packages/jits-xslt-polyfill
+          npm run build:wasm
+          npm test
+          npm pack --pack-destination ../../dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-packages
+          path: |
+            dist/jits-xslt-chromium-v*.zip
+            dist/jits-xslt-solution-*.tgz
+
+  python-wheels:
+    name: Build Python Wheels (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            args: --release --out dist/wheels --find-interpreter
+            manylinux: auto
+          - os: macos-latest
+            args: --release --out dist/wheels --find-interpreter
+            manylinux: ""
+          - os: windows-latest
+            args: --release --out dist/wheels --find-interpreter
+            manylinux: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          working-directory: crates/jits-xslt-py
+          args: ${{ matrix.args }}
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.os }}
+          path: crates/jits-xslt-py/dist/wheels/*.whl
+
+  python-sdist:
+    name: Build Python sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          working-directory: crates/jits-xslt-py
+          args: --out dist/wheels
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-sdist
+          path: crates/jits-xslt-py/dist/wheels/*.tar.gz
+
+  github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [cli-and-c-api, wasm-extension-npm, python-wheels, python-sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*

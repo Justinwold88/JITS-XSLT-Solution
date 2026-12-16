@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "jits-xslt"
-version = "0.1.0"
+version = "1.0.0"
 description = "Memory-safe, zero-C XSLT 1.0 and XPath 1.0 engine powered by pure Rust"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -12,7 +12,7 @@ license = { text = "MIT OR Apache-2.0" }
 authors = [{ name = "Justin Wold", email = "justin@justintimesoftware.solutions" }]
 keywords = ["xslt", "xpath", "xml", "rust", "libxslt"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "License :: OSI Approved :: MIT License",
