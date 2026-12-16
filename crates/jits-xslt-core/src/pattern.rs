@@ -171,16 +171,58 @@ impl Pattern {
         node: NodeId,
         keys: Option<&dyn KeyPatternResolver>,
     ) -> Result<bool, XPathError> {
+        self.matches_branches(doc, node, keys, None)
+    }
+
+    /// Matches `node`, a node of the document that `context` is focused on,
+    /// evaluating predicates in a copy of `context`. The copy keeps the
+    /// context's documents, variables, functions and limits; only the node,
+    /// position, size and namespaces change. `xsl:number` uses this so its
+    /// `count` and `from` patterns can refer to variables in scope; template
+    /// and key patterns keep using [`Self::matches_with_keys`], where XSLT 1.0
+    /// sections 5.3 and 12.2 forbid variable references.
+    pub fn matches_in_context(
+        &self,
+        context: &Context<'_>,
+        node: NodeId,
+        keys: Option<&dyn KeyPatternResolver>,
+    ) -> Result<bool, XPathError> {
+        self.matches_branches(context.document(), node, keys, Some(context))
+    }
+
+    fn matches_branches(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        keys: Option<&dyn KeyPatternResolver>,
+        base: Option<&Context<'_>>,
+    ) -> Result<bool, XPathError> {
         let mut namespaces = Namespaces::new();
         for (prefix, uri) in &self.namespaces {
             namespaces.insert(prefix, uri);
         }
+        let env = MatchEnv {
+            namespaces: &namespaces,
+            keys,
+            base,
+        };
         for branch in &self.branches {
-            if branch_matches(branch, doc, node, &namespaces, keys)? {
+            if branch_matches(branch, doc, node, &env)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The source text of every step predicate, so a caller can prepare the
+    /// variables they refer to before matching.
+    pub fn predicate_sources(&self) -> impl Iterator<Item = &str> {
+        self.branches.iter().flat_map(|branch| {
+            branch
+                .steps
+                .iter()
+                .flat_map(|step| step.predicates.iter().map(CompiledExpr::source))
+        })
     }
 }
 
@@ -695,17 +737,25 @@ fn split_top_level(source: &str, delimiter: char) -> Result<Vec<&str>, PatternEr
     Ok(parts)
 }
 
+/// What one match needs besides the branch and the node: the pattern's
+/// namespaces, the key index for `key()` anchors, and an optional context
+/// whose variables and documents step predicates may use.
+struct MatchEnv<'e> {
+    namespaces: &'e Namespaces,
+    keys: Option<&'e dyn KeyPatternResolver>,
+    base: Option<&'e Context<'e>>,
+}
+
 fn branch_matches(
     branch: &PatternBranch,
     doc: &Document,
     node: NodeId,
-    namespaces: &Namespaces,
-    keys: Option<&dyn KeyPatternResolver>,
+    env: &MatchEnv<'_>,
 ) -> Result<bool, XPathError> {
     if branch.steps.is_empty() {
-        return anchor_matches(branch.anchor.as_ref(), doc, node, keys);
+        return anchor_matches(branch.anchor.as_ref(), doc, node, env.keys);
     }
-    match_step(branch, branch.steps.len() - 1, doc, node, namespaces, keys)
+    match_step(branch, branch.steps.len() - 1, doc, node, env)
 }
 
 fn match_step(
@@ -713,15 +763,14 @@ fn match_step(
     index: usize,
     doc: &Document,
     node: NodeId,
-    namespaces: &Namespaces,
-    keys: Option<&dyn KeyPatternResolver>,
+    env: &MatchEnv<'_>,
 ) -> Result<bool, XPathError> {
-    if !step_matches_at_node(&branch.steps[index], doc, node, namespaces)? {
+    if !step_matches_at_node(&branch.steps[index], doc, node, env)? {
         return Ok(false);
     }
     let Some(previous_index) = index.checked_sub(1) else {
         if branch.anchor.is_some() {
-            return relation_to_anchor(branch, doc, node, namespaces, keys);
+            return relation_to_anchor(branch, doc, node, env.keys);
         }
         return Ok(!branch.rooted || doc.parent(node) == Some(doc.root()));
     };
@@ -729,7 +778,7 @@ fn match_step(
     let relation = branch.relations[previous_index];
     let mut candidate = doc.parent(node);
     while let Some(parent) = candidate {
-        if match_step(branch, previous_index, doc, parent, namespaces, keys)? {
+        if match_step(branch, previous_index, doc, parent, env)? {
             return Ok(true);
         }
         if relation == Relation::Child {
@@ -744,7 +793,6 @@ fn relation_to_anchor(
     branch: &PatternBranch,
     doc: &Document,
     node: NodeId,
-    _namespaces: &Namespaces,
     keys: Option<&dyn KeyPatternResolver>,
 ) -> Result<bool, XPathError> {
     let mut candidate = doc.parent(node);
@@ -782,7 +830,7 @@ fn step_matches_at_node(
     step: &StepPattern,
     doc: &Document,
     node: NodeId,
-    namespaces: &Namespaces,
+    env: &MatchEnv<'_>,
 ) -> Result<bool, XPathError> {
     let Some(parent) = doc.parent(node) else {
         return Ok(false);
@@ -807,10 +855,12 @@ fn step_matches_at_node(
         let size = filtered.len();
         let mut kept = Vec::with_capacity(size);
         for (position, &candidate) in filtered.iter().enumerate() {
-            let context = Context::new(doc)
-                .with_node(NodeRef::primary(candidate))
-                .with_position(position + 1, size)
-                .with_namespaces(namespaces);
+            let context = match env.base {
+                Some(base) => base.with_node(NodeRef::new(base.node().doc, candidate)),
+                None => Context::new(doc).with_node(NodeRef::primary(candidate)),
+            }
+            .with_position(position + 1, size)
+            .with_namespaces(env.namespaces);
             let matched = match predicate.evaluate(&context)? {
                 Value::Number(n) => n == (position + 1) as f64,
                 other => other.to_boolean(),

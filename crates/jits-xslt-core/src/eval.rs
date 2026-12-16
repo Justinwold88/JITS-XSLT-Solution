@@ -21,7 +21,7 @@ use crate::compile::{
 };
 use crate::decimal::format_number as format_decimal_number;
 use crate::documents::{parse_xml_text, DocumentKey, TransformDocuments};
-use crate::numbering::format_numbers;
+use crate::numbering::{format_numbers, needs_string_recovery};
 use crate::pattern::{KeyPatternResolver, Pattern};
 use crate::result::{OutputBudget, ResultBuilder, ResultTree, SetAttribute};
 use crate::serialize::{serialize_bytes, serialize_string};
@@ -368,7 +368,7 @@ impl<'a> TransformContext<'a> {
                 let Some(pattern) = &rule.pattern else {
                     continue;
                 };
-                if context.pattern_matches_node(pattern, node)? {
+                if context.pattern_matches_node(pattern, node, false)? {
                     return context.apply_rule(rule, node, mode, position, size, params);
                 }
             }
@@ -1186,12 +1186,27 @@ impl<'a> TransformContext<'a> {
             let value = self
                 .evaluate(expression, namespaces)?
                 .to_number(&self.documents);
-            vec![if value.is_finite() {
-                (value + 0.5).floor()
-            } else {
-                value
-            }]
+            if needs_string_recovery(value) {
+                // XSLT 1.0 section 7.7 (erratum E24): NaN, an infinity or a
+                // number below 0.5 is an error the processor may recover
+                // from by writing string(number) instead.
+                let text = Value::Number(value).to_string(&self.documents);
+                return self.result.text(&text, false);
+            }
+            vec![(value + 0.5).floor()]
         } else {
+            for pattern in ["count", "from"]
+                .into_iter()
+                .filter_map(|name| pattern_attribute(attributes, name))
+            {
+                for source in pattern.predicate_sources() {
+                    for name in variable_references(source, pattern.namespaces())? {
+                        if self.runtime_value(&name).is_none() {
+                            self.ensure_global(&name)?;
+                        }
+                    }
+                }
+            }
             self.numbering_sequence(attributes)?
         };
         let output = format_numbers(&numbers, &format, grouping_separator, grouping_size);
@@ -1210,16 +1225,16 @@ impl<'a> TransformContext<'a> {
         let node = self.focus.node;
         let document = self.document_for(node)?;
         let matches = |pattern: &Pattern, candidate: NodeId| {
-            self.pattern_matches_node(pattern, NodeRef::new(node.doc, candidate))
+            self.pattern_matches_node(pattern, NodeRef::new(node.doc, candidate), true)
         };
         let matches: &PatternMatcher<'_> = &matches;
         match level.as_str() {
             "single" => {
+                // The first ancestor-or-self that matches `count`, searching
+                // no higher than the nearest ancestor-or-self matching
+                // `from`. That `from` node may itself be counted.
                 let mut candidate = Some(node.node);
                 while let Some(current) = candidate {
-                    if pattern_matches(matches, from_pattern, current)? {
-                        return Ok(Vec::new());
-                    }
                     if count_matches(matches, count_pattern, document, current, node.node)? {
                         return Ok(vec![sibling_number(
                             matches,
@@ -1229,6 +1244,9 @@ impl<'a> TransformContext<'a> {
                             node.node,
                         )? as f64]);
                     }
+                    if pattern_matches(matches, from_pattern, current)? {
+                        return Ok(Vec::new());
+                    }
                     candidate = document.parent(current);
                 }
                 Ok(Vec::new())
@@ -1237,11 +1255,11 @@ impl<'a> TransformContext<'a> {
                 let mut candidates = Vec::new();
                 let mut current = Some(node.node);
                 while let Some(candidate) = current {
-                    if pattern_matches(matches, from_pattern, candidate)? {
-                        break;
-                    }
                     if count_matches(matches, count_pattern, document, candidate, node.node)? {
                         candidates.push(candidate);
+                    }
+                    if pattern_matches(matches, from_pattern, candidate)? {
+                        break;
                     }
                     current = document.parent(candidate);
                 }
@@ -1255,10 +1273,21 @@ impl<'a> TransformContext<'a> {
                     .collect()
             }
             "any" => {
+                // The preceding and ancestor-or-self axes in document order:
+                // every node up to and including this one, leaving out
+                // attribute and namespace nodes other than this node itself.
                 let mut nodes = Vec::new();
                 for candidate in document.all_nodes() {
                     if candidate > node.node {
                         break;
+                    }
+                    if candidate != node.node
+                        && matches!(
+                            document.kind(candidate),
+                            NodeKind::Attribute | NodeKind::Namespace
+                        )
+                    {
+                        continue;
                     }
                     nodes.push(candidate);
                 }
@@ -1266,7 +1295,9 @@ impl<'a> TransformContext<'a> {
                     let mut boundary = None;
                     for (index, candidate) in nodes.iter().enumerate().rev() {
                         if matches(from_pattern, *candidate)? {
-                            boundary = Some(index + 1);
+                            // The `from` node itself is counted when it
+                            // matches `count`.
+                            boundary = Some(index);
                             break;
                         }
                     }
@@ -1437,11 +1468,32 @@ impl<'a> TransformContext<'a> {
 
     /// Matches `node` against `pattern`. A pattern anchored by `key()` gets
     /// the transformation's key index, built on demand over the node's own
-    /// document (XSLT 1.0 section 5.2); any other pattern matches directly.
-    fn pattern_matches_node(&self, pattern: &Pattern, node: NodeRef) -> Result<bool, XsltError> {
+    /// document (XSLT 1.0 section 5.2).
+    ///
+    /// With `with_variables`, step predicates can read the variables in
+    /// scope. Only `xsl:number` `count` and `from` ask for that; template
+    /// and key patterns stay variable-free (XSLT 1.0 sections 5.3 and 12.2).
+    fn pattern_matches_node(
+        &self,
+        pattern: &Pattern,
+        node: NodeRef,
+        with_variables: bool,
+    ) -> Result<bool, XsltError> {
+        let variables = RuntimeVariables {
+            scopes: &self.scopes,
+            globals: &self.global_values,
+        };
+        let predicate_base = with_variables.then(|| {
+            Context::with_documents(&self.documents, node)
+                .with_variables(&variables)
+                .with_limits(EvalLimits::secure_defaults())
+        });
         if !pattern.has_key_anchor() {
-            let document = self.document_for(node)?;
-            return pattern.matches(document, node.node).map_err(Into::into);
+            return match &predicate_base {
+                Some(base) => pattern.matches_in_context(base, node.node, None),
+                None => pattern.matches(self.document_for(node)?, node.node),
+            }
+            .map_err(Into::into);
         }
         let mut resolved_namespaces = Namespaces::new();
         for (prefix, uri) in pattern.namespaces() {
@@ -1449,10 +1501,6 @@ impl<'a> TransformContext<'a> {
                 resolved_namespaces.insert(prefix, uri);
             }
         }
-        let variables = RuntimeVariables {
-            scopes: &self.scopes,
-            globals: &self.global_values,
-        };
         let functions = XsltFunctions::new(
             self.current_node,
             pattern.namespaces(),
@@ -1480,6 +1528,7 @@ impl<'a> TransformContext<'a> {
             &self.stylesheet.keys,
             &self.key_cache,
             node.node,
+            predicate_base.as_ref(),
         );
         match self.function_error.take() {
             Some(error) if matched.is_err() => Err(error),
@@ -1886,8 +1935,15 @@ fn build_key_index(
                 .with_node(NodeRef::new(context.node().doc, node))
                 .with_position(1, 1)
                 .with_namespaces(&namespaces);
-            if !match_with_key_index(&definition.pattern, &node_context, definitions, cache, node)
-                .map_err(|error| match error {
+            if !match_with_key_index(
+                &definition.pattern,
+                &node_context,
+                definitions,
+                cache,
+                node,
+                None,
+            )
+            .map_err(|error| match error {
                 error @ XPathError::UnknownFunction { .. } => error,
                 _ => XPathError::UnknownFunction {
                     name: "key() match pattern".to_owned(),
@@ -1968,17 +2024,22 @@ impl KeyPatternResolver for ContextKeyResolver<'_, '_> {
 
 /// Matches `node` (in the context node's document) against `pattern`, giving
 /// `key()`-anchored branches the shared key index. Patterns without `key()`
-/// skip the resolver entirely.
+/// skip the resolver entirely. With `predicates`, step predicates are
+/// evaluated in a copy of that context, so they can read its variables.
 fn match_with_key_index(
     pattern: &Pattern,
     context: &Context<'_>,
     definitions: &[KeyDefinition],
     cache: &RefCell<KeyIndexCache>,
     node: NodeId,
+    predicates: Option<&Context<'_>>,
 ) -> Result<bool, XPathError> {
     let document = context.document();
     if !pattern.has_key_anchor() {
-        return pattern.matches(document, node);
+        return match predicates {
+            Some(base) => pattern.matches_in_context(base, node, None),
+            None => pattern.matches(document, node),
+        };
     }
     let resolver = ContextKeyResolver {
         context,
@@ -1987,7 +2048,10 @@ fn match_with_key_index(
         namespaces: pattern.namespaces(),
         error: RefCell::new(None),
     };
-    let matched = pattern.matches_with_keys(document, node, Some(&resolver))?;
+    let matched = match predicates {
+        Some(base) => pattern.matches_in_context(base, node, Some(&resolver))?,
+        None => pattern.matches_with_keys(document, node, Some(&resolver))?,
+    };
     if let Some(error) = resolver.error.into_inner() {
         return Err(error);
     }
