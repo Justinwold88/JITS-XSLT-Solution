@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use jits_xslt_tree::{
@@ -21,7 +22,7 @@ use crate::compile::{
 use crate::decimal::format_number as format_decimal_number;
 use crate::documents::{parse_xml_text, DocumentKey, TransformDocuments};
 use crate::numbering::format_numbers;
-use crate::pattern::Pattern;
+use crate::pattern::{KeyPatternResolver, Pattern};
 use crate::result::{OutputBudget, ResultBuilder, ResultTree, SetAttribute};
 use crate::serialize::{serialize_bytes, serialize_string};
 use crate::sort::{compare_keys, CaseOrder, SortDataType, SortOrder, SortSettings, SortValue};
@@ -363,12 +364,11 @@ impl<'a> TransformContext<'a> {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let document = context.document_for(node)?;
             for rule in candidates {
                 let Some(pattern) = &rule.pattern else {
                     continue;
                 };
-                if pattern.matches(document, node.node)? {
+                if context.pattern_matches_node(pattern, node)? {
                     return context.apply_rule(rule, node, mode, position, size, params);
                 }
             }
@@ -1209,17 +1209,25 @@ impl<'a> TransformContext<'a> {
         let from_pattern = pattern_attribute(attributes, "from");
         let node = self.focus.node;
         let document = self.document_for(node)?;
+        let matches = |pattern: &Pattern, candidate: NodeId| {
+            self.pattern_matches_node(pattern, NodeRef::new(node.doc, candidate))
+        };
+        let matches: &PatternMatcher<'_> = &matches;
         match level.as_str() {
             "single" => {
                 let mut candidate = Some(node.node);
                 while let Some(current) = candidate {
-                    if pattern_matches(from_pattern, document, current)? {
+                    if pattern_matches(matches, from_pattern, current)? {
                         return Ok(Vec::new());
                     }
-                    if count_matches(count_pattern, document, current, node.node)? {
-                        return Ok(vec![
-                            sibling_number(document, current, count_pattern, node.node)? as f64,
-                        ]);
+                    if count_matches(matches, count_pattern, document, current, node.node)? {
+                        return Ok(vec![sibling_number(
+                            matches,
+                            document,
+                            current,
+                            count_pattern,
+                            node.node,
+                        )? as f64]);
                     }
                     candidate = document.parent(current);
                 }
@@ -1229,10 +1237,10 @@ impl<'a> TransformContext<'a> {
                 let mut candidates = Vec::new();
                 let mut current = Some(node.node);
                 while let Some(candidate) = current {
-                    if pattern_matches(from_pattern, document, candidate)? {
+                    if pattern_matches(matches, from_pattern, candidate)? {
                         break;
                     }
-                    if count_matches(count_pattern, document, candidate, node.node)? {
+                    if count_matches(matches, count_pattern, document, candidate, node.node)? {
                         candidates.push(candidate);
                     }
                     current = document.parent(candidate);
@@ -1241,7 +1249,7 @@ impl<'a> TransformContext<'a> {
                 candidates
                     .into_iter()
                     .map(|candidate| {
-                        sibling_number(document, candidate, count_pattern, node.node)
+                        sibling_number(matches, document, candidate, count_pattern, node.node)
                             .map(|number| number as f64)
                     })
                     .collect()
@@ -1257,7 +1265,7 @@ impl<'a> TransformContext<'a> {
                 let start = if let Some(from_pattern) = from_pattern {
                     let mut boundary = None;
                     for (index, candidate) in nodes.iter().enumerate().rev() {
-                        if from_pattern.matches(document, *candidate)? {
+                        if matches(from_pattern, *candidate)? {
                             boundary = Some(index + 1);
                             break;
                         }
@@ -1268,7 +1276,7 @@ impl<'a> TransformContext<'a> {
                 };
                 let mut number = 0usize;
                 for candidate in nodes.into_iter().skip(start) {
-                    if count_matches(count_pattern, document, candidate, node.node)? {
+                    if count_matches(matches, count_pattern, document, candidate, node.node)? {
                         number = number.saturating_add(1);
                     }
                 }
@@ -1424,6 +1432,58 @@ impl<'a> TransformContext<'a> {
     fn bind_local(&mut self, name: ExpandedQName, value: RuntimeValue) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, value);
+        }
+    }
+
+    /// Matches `node` against `pattern`. A pattern anchored by `key()` gets
+    /// the transformation's key index, built on demand over the node's own
+    /// document (XSLT 1.0 section 5.2); any other pattern matches directly.
+    fn pattern_matches_node(&self, pattern: &Pattern, node: NodeRef) -> Result<bool, XsltError> {
+        if !pattern.has_key_anchor() {
+            let document = self.document_for(node)?;
+            return pattern.matches(document, node.node).map_err(Into::into);
+        }
+        let mut resolved_namespaces = Namespaces::new();
+        for (prefix, uri) in pattern.namespaces() {
+            if !prefix.is_empty() {
+                resolved_namespaces.insert(prefix, uri);
+            }
+        }
+        let variables = RuntimeVariables {
+            scopes: &self.scopes,
+            globals: &self.global_values,
+        };
+        let functions = XsltFunctions::new(
+            self.current_node,
+            pattern.namespaces(),
+            &self.stylesheet.keys,
+            &self.key_cache,
+            &self.stylesheet.decimal_formats,
+            DocumentFunction {
+                stylesheet: self.stylesheet,
+                allow_external_resources: self.config.allow_external_resources,
+                documents: &self.documents,
+                loader: self.loader,
+                module: self.module,
+                error: &self.function_error,
+            },
+        );
+        let context = Context::with_documents(&self.documents, node)
+            .with_position(1, 1)
+            .with_namespaces(&resolved_namespaces)
+            .with_variables(&variables)
+            .with_functions(&functions)
+            .with_limits(EvalLimits::secure_defaults());
+        let matched = match_with_key_index(
+            pattern,
+            &context,
+            &self.stylesheet.keys,
+            &self.key_cache,
+            node.node,
+        );
+        match self.function_error.take() {
+            Some(error) if matched.is_err() => Err(error),
+            _ => matched.map_err(Into::into),
         }
     }
 
@@ -1673,24 +1733,27 @@ fn pattern_attribute<'a>(attributes: &'a [CompiledAttribute], name: &str) -> Opt
     })
 }
 
+/// Matches a pattern against a node of the document being numbered, with the
+/// runtime's key index available to `key()`-anchored patterns.
+type PatternMatcher<'a> = dyn Fn(&Pattern, NodeId) -> Result<bool, XsltError> + 'a;
+
 fn pattern_matches(
+    matches: &PatternMatcher<'_>,
     pattern: Option<&Pattern>,
-    document: &Document,
     node: NodeId,
 ) -> Result<bool, XsltError> {
-    pattern.map_or(Ok(false), |pattern| {
-        pattern.matches(document, node).map_err(Into::into)
-    })
+    pattern.map_or(Ok(false), |pattern| matches(pattern, node))
 }
 
 fn count_matches(
+    matches: &PatternMatcher<'_>,
     pattern: Option<&Pattern>,
     document: &Document,
     candidate: NodeId,
     context_node: NodeId,
 ) -> Result<bool, XsltError> {
     if let Some(pattern) = pattern {
-        return pattern.matches(document, candidate).map_err(Into::into);
+        return matches(pattern, candidate);
     }
     let focus_kind = document.kind(context_node);
     let candidate_kind = document.kind(candidate);
@@ -1707,6 +1770,7 @@ fn count_matches(
 }
 
 fn sibling_number(
+    matches: &PatternMatcher<'_>,
     document: &Document,
     candidate: NodeId,
     pattern: Option<&Pattern>,
@@ -1725,7 +1789,7 @@ fn sibling_number(
         if sibling == candidate {
             return Ok(count.saturating_add(1));
         }
-        if count_matches(pattern, document, sibling, context_node)? {
+        if count_matches(matches, pattern, document, sibling, context_node)? {
             count = count.saturating_add(1);
         }
     }
@@ -1761,10 +1825,173 @@ impl VariableResolver for RuntimeVariables<'_> {
     }
 }
 
+/// A built key index: each `use` value mapped to its nodes in document order.
+type KeyIndex = Rc<HashMap<String, Vec<NodeId>>>;
+
 #[derive(Debug, Default)]
 struct KeyIndexCache {
-    indexes: HashMap<(DocId, ExpandedQName), HashMap<String, Vec<NodeId>>>,
+    indexes: HashMap<(DocId, ExpandedQName), KeyIndex>,
     building: HashSet<(DocId, ExpandedQName)>,
+}
+
+impl KeyIndexCache {
+    /// Returns the index for key `name` over the document of the context
+    /// node, building it on first use. `key()` in XPath and `key()` in match
+    /// patterns share this cache and its guard against recursive keys.
+    fn index(
+        cache: &RefCell<Self>,
+        context: &Context<'_>,
+        definitions: &[KeyDefinition],
+        name: &ExpandedQName,
+    ) -> Result<KeyIndex, XPathError> {
+        let key = (context.node().doc, name.clone());
+        if let Some(index) = cache.borrow().indexes.get(&key) {
+            return Ok(Rc::clone(index));
+        }
+        if !cache.borrow_mut().building.insert(key.clone()) {
+            return Err(XPathError::UnknownFunction {
+                name: "recursive xsl:key definition".to_owned(),
+            });
+        }
+        let built = build_key_index(cache, context, definitions, name);
+        let mut cache = cache.borrow_mut();
+        cache.building.remove(&key);
+        let index = Rc::new(built?);
+        cache.indexes.insert(key, Rc::clone(&index));
+        Ok(index)
+    }
+}
+
+fn build_key_index(
+    cache: &RefCell<KeyIndexCache>,
+    context: &Context<'_>,
+    definitions: &[KeyDefinition],
+    name: &ExpandedQName,
+) -> Result<HashMap<String, Vec<NodeId>>, XPathError> {
+    let document = context.document();
+    let mut index: HashMap<String, Vec<NodeId>> = HashMap::new();
+    let mut indexed_nodes = 0usize;
+    let mut indexed_pairs = 0usize;
+    for node in document.all_nodes() {
+        let mut values_for_node = HashSet::new();
+        for definition in definitions.iter().filter(|entry| &entry.name == name) {
+            context.charge(1)?;
+            let mut namespaces = Namespaces::new();
+            for (prefix, uri) in &definition.namespaces {
+                if !prefix.is_empty() {
+                    namespaces.insert(prefix, uri);
+                }
+            }
+            let node_context = context
+                .with_node(NodeRef::new(context.node().doc, node))
+                .with_position(1, 1)
+                .with_namespaces(&namespaces);
+            if !match_with_key_index(&definition.pattern, &node_context, definitions, cache, node)
+                .map_err(|error| match error {
+                error @ XPathError::UnknownFunction { .. } => error,
+                _ => XPathError::UnknownFunction {
+                    name: "key() match pattern".to_owned(),
+                },
+            })? {
+                continue;
+            }
+            let value = definition
+                .use_expression
+                .evaluate(&node_context)
+                .map_err(|_| XPathError::UnknownFunction {
+                    name: "xsl:key use expression".to_owned(),
+                })?;
+            let values = match value {
+                Value::NodeSet(nodes) => nodes
+                    .into_iter()
+                    .map(|node| Value::NodeSet(vec![node]).to_string(context.documents()))
+                    .collect::<Vec<_>>(),
+                value => vec![value.to_string(context.documents())],
+            };
+            values_for_node.extend(values);
+        }
+        if !values_for_node.is_empty() {
+            indexed_nodes = indexed_nodes.saturating_add(1);
+            indexed_pairs = indexed_pairs.saturating_add(values_for_node.len());
+            if indexed_nodes > context.limits().max_node_set_size
+                || indexed_pairs > context.limits().max_node_set_size
+            {
+                return Err(XPathError::EvalLimitExceeded {
+                    what: "key index nodes",
+                    max: context.limits().max_node_set_size as u64,
+                });
+            }
+            for value in values_for_node {
+                index.entry(value).or_default().push(node);
+            }
+        }
+    }
+    Ok(index)
+}
+
+/// Resolves `key()` anchors in a match pattern against the shared key index
+/// of the context node's document (XSLT 1.0 section 5.2).
+struct ContextKeyResolver<'c, 'a> {
+    context: &'c Context<'a>,
+    definitions: &'c [KeyDefinition],
+    cache: &'c RefCell<KeyIndexCache>,
+    namespaces: &'c HashMap<String, String>,
+    /// The first error met while building an index. The resolver trait
+    /// returns `bool`, so the caller checks this after matching.
+    error: RefCell<Option<XPathError>>,
+}
+
+impl KeyPatternResolver for ContextKeyResolver<'_, '_> {
+    fn contains(&self, name: &str, value: &str, node: NodeId) -> bool {
+        if self.error.borrow().is_some() {
+            return false;
+        }
+        let Ok(name) = parse_lexical_qname(name, self.namespaces) else {
+            return false;
+        };
+        if !self
+            .definitions
+            .iter()
+            .any(|definition| definition.name == name)
+        {
+            return false;
+        }
+        match KeyIndexCache::index(self.cache, self.context, self.definitions, &name) {
+            Ok(index) => index.get(value).is_some_and(|nodes| nodes.contains(&node)),
+            Err(error) => {
+                *self.error.borrow_mut() = Some(error);
+                false
+            }
+        }
+    }
+}
+
+/// Matches `node` (in the context node's document) against `pattern`, giving
+/// `key()`-anchored branches the shared key index. Patterns without `key()`
+/// skip the resolver entirely.
+fn match_with_key_index(
+    pattern: &Pattern,
+    context: &Context<'_>,
+    definitions: &[KeyDefinition],
+    cache: &RefCell<KeyIndexCache>,
+    node: NodeId,
+) -> Result<bool, XPathError> {
+    let document = context.document();
+    if !pattern.has_key_anchor() {
+        return pattern.matches(document, node);
+    }
+    let resolver = ContextKeyResolver {
+        context,
+        definitions,
+        cache,
+        namespaces: pattern.namespaces(),
+        error: RefCell::new(None),
+    };
+    let matched = pattern.matches_with_keys(document, node, Some(&resolver))?;
+    if let Some(error) = resolver.error.into_inner() {
+        return Err(error);
+    }
+    Ok(matched)
 }
 
 struct KeyFunction<'a> {
@@ -1790,87 +2017,7 @@ impl XPathFunction for KeyFunction<'_> {
         {
             return Ok(Value::NodeSet(Vec::new()));
         }
-        let key = (context.node().doc, name.clone());
-        let cached = self.cache.borrow().indexes.get(&key).cloned();
-        let index = if let Some(index) = cached {
-            index
-        } else {
-            {
-                let mut cache = self.cache.borrow_mut();
-                if !cache.building.insert(key.clone()) {
-                    return Err(XPathError::UnknownFunction {
-                        name: "recursive xsl:key definition".to_owned(),
-                    });
-                }
-            }
-            let built = (|| {
-                let document = context.document();
-                let mut index: HashMap<String, Vec<NodeId>> = HashMap::new();
-                let mut indexed_nodes = 0usize;
-                let mut indexed_pairs = 0usize;
-                for node in document.all_nodes() {
-                    let mut values_for_node = HashSet::new();
-                    for definition in self.definitions.iter().filter(|entry| entry.name == name) {
-                        context.charge(1)?;
-                        let mut namespaces = Namespaces::new();
-                        for (prefix, uri) in &definition.namespaces {
-                            if !prefix.is_empty() {
-                                namespaces.insert(prefix, uri);
-                            }
-                        }
-                        if !definition.pattern.matches(document, node).map_err(|_| {
-                            XPathError::UnknownFunction {
-                                name: "key() match pattern".to_owned(),
-                            }
-                        })? {
-                            continue;
-                        }
-                        let node_context = context
-                            .with_node(NodeRef::new(context.node().doc, node))
-                            .with_position(1, 1)
-                            .with_namespaces(&namespaces);
-                        let value =
-                            definition
-                                .use_expression
-                                .evaluate(&node_context)
-                                .map_err(|_| XPathError::UnknownFunction {
-                                    name: "xsl:key use expression".to_owned(),
-                                })?;
-                        let values = match value {
-                            Value::NodeSet(nodes) => nodes
-                                .into_iter()
-                                .map(|node| {
-                                    Value::NodeSet(vec![node]).to_string(context.documents())
-                                })
-                                .collect::<Vec<_>>(),
-                            value => vec![value.to_string(context.documents())],
-                        };
-                        values_for_node.extend(values);
-                    }
-                    if !values_for_node.is_empty() {
-                        indexed_nodes = indexed_nodes.saturating_add(1);
-                        indexed_pairs = indexed_pairs.saturating_add(values_for_node.len());
-                        if indexed_nodes > context.limits().max_node_set_size
-                            || indexed_pairs > context.limits().max_node_set_size
-                        {
-                            return Err(XPathError::EvalLimitExceeded {
-                                what: "key index nodes",
-                                max: context.limits().max_node_set_size as u64,
-                            });
-                        }
-                        for value in values_for_node {
-                            index.entry(value).or_default().push(node);
-                        }
-                    }
-                }
-                Ok::<_, XPathError>(index)
-            })();
-            let mut cache = self.cache.borrow_mut();
-            cache.building.remove(&key);
-            let index = built?;
-            cache.indexes.insert(key.clone(), index.clone());
-            index
-        };
+        let index = KeyIndexCache::index(self.cache, context, self.definitions, &name)?;
 
         let search_values = match &args[1] {
             Value::NodeSet(nodes) => nodes

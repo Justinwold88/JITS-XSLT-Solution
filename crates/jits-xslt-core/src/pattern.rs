@@ -117,6 +117,22 @@ impl Pattern {
         })
     }
 
+    /// The namespace bindings in scope where the pattern was written. A
+    /// [`KeyPatternResolver`] uses them to expand a `key()` name.
+    #[must_use]
+    pub fn namespaces(&self) -> &HashMap<String, String> {
+        &self.namespaces
+    }
+
+    /// Whether any branch is anchored by `key()`, so matching it needs a
+    /// [`KeyPatternResolver`].
+    #[must_use]
+    pub fn has_key_anchor(&self) -> bool {
+        self.branches
+            .iter()
+            .any(|branch| matches!(branch.anchor, Some(Anchor::Key(..))))
+    }
+
     /// Returns every branch's default priority in source order.
     #[must_use]
     pub fn default_priorities(&self) -> Vec<f64> {
