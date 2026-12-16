@@ -1,0 +1,51 @@
+{
+  "$schema": "https://floss.fund/schema/v1.0.0/funding.schema.json#",
+  "version": "v1.0.0",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Justin Wold",
+    "email": "justin@justintimesoftware.solutions",
+    "description": "Founder of JustIn Time Software Solutions and creator of JITS-XSLT-Solution.",
+    "webpageUrl": {
+      "url": "https://justintimesoftware.solutions"
+    }
+  },
+  "projects": [
+    {
+      "guid": "jits-xslt-solution",
+      "name": "JITS-XSLT-Solution",
+      "description": "Memory-safe, zero-C XSLT 1.0 and XPath 1.0 engine in pure Rust (#![forbid(unsafe_code)]), 2.2x faster than xsltproc, with CLI, WASM, Python, and C11 FFI.",
+      "webpageUrl": {
+        "url": "https://justinwold88.github.io/JITS-XSLT-Solution/"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/Justinwold88/JITS-XSLT-Solution"
+      },
+      "licenses": ["spdx:MIT", "spdx:Apache-2.0"],
+      "tags": ["rust", "xslt", "xpath", "xml", "security", "wasm", "memory-safety"]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/Justinwold88",
+        "description": "Sponsor ongoing maintenance and W3C/security hardening via GitHub Sponsors."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "core-maintenance",
+        "status": "active",
+        "name": "Core Maintenance & Security Hardening",
+        "description": "Sustains W3C conformance, OSS-Fuzz monitoring, and multi-registry releases.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": ["github-sponsors"]
+      }
+    ]
+  }
+}
