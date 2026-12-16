@@ -673,12 +673,17 @@ impl Compiler<'_> {
                     });
                     Ok(nested)
                 } else {
+                    // XSLT 1.0 section 2.6.2: an included module may start
+                    // with its own xsl:import elements. The import-first rule
+                    // applies within each module, so what came before the
+                    // xsl:include in this module doesn't count against it.
+                    // Its imports move up to follow this module's imports.
                     self.expand_includes(
                         Arc::clone(&included),
                         included_root,
                         Some(resolved_uri.clone()),
                         root_info.forwards_compatible,
-                        seen_non_import,
+                        false,
                         included_module,
                     )
                 };
@@ -1500,18 +1505,19 @@ fn compile_children(
 ) -> Result<Vec<TemplateNode>, XsltError> {
     let mut nodes = Vec::new();
     let preserve_whitespace = stylesheet_preserves_whitespace(document, parent);
+    // Comments and processing instructions are dropped from the stylesheet
+    // before whitespace stripping, so text on either side of one is a single
+    // run, and only a run that is all whitespace is stripped.
+    let mut text_run: Option<String> = None;
     for child in document.children(parent) {
         match document.kind(child) {
-            NodeKind::Text => {
-                let text = document.value(child);
-                let whitespace_only = text
-                    .chars()
-                    .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'));
-                if !whitespace_only || preserve_whitespace {
-                    nodes.push(TemplateNode::Text(text.to_owned()));
-                }
+            NodeKind::Text => text_run
+                .get_or_insert_with(String::new)
+                .push_str(document.value(child)),
+            NodeKind::Element => {
+                push_stylesheet_text(&mut nodes, text_run.take(), preserve_whitespace);
+                nodes.push(compile_element(document, child, forwards_compatible)?);
             }
-            NodeKind::Element => nodes.push(compile_element(document, child, forwards_compatible)?),
             NodeKind::Comment
             | NodeKind::ProcessingInstruction
             | NodeKind::Root
@@ -1519,7 +1525,22 @@ fn compile_children(
             | NodeKind::Namespace => {}
         }
     }
+    push_stylesheet_text(&mut nodes, text_run.take(), preserve_whitespace);
     Ok(nodes)
+}
+
+/// Adds one merged run of stylesheet text, unless it is whitespace only and
+/// whitespace is not preserved here (XSLT 1.0 section 3.4).
+fn push_stylesheet_text(nodes: &mut Vec<TemplateNode>, text: Option<String>, preserve: bool) {
+    let Some(text) = text else {
+        return;
+    };
+    let whitespace_only = text
+        .chars()
+        .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'));
+    if !whitespace_only || preserve {
+        nodes.push(TemplateNode::Text(text));
+    }
 }
 
 fn stylesheet_preserves_whitespace(document: &Document, parent: NodeId) -> bool {

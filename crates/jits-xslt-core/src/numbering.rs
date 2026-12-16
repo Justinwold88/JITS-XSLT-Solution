@@ -1,5 +1,15 @@
 //! XSLT 1.0 `xsl:number` token formatting.
 
+/// Whether an `xsl:number` `value` must be written as `string(value)`
+/// instead of being formatted. XSLT 1.0 section 7.7 (erratum E24) makes NaN,
+/// an infinity, or a number below 0.5 an error from which the processor may
+/// recover by converting the number with the `string` function. This
+/// engine recovers, so negative numbers and zero print as themselves and no
+/// format token, padding or grouping applies.
+pub(crate) fn needs_string_recovery(value: f64) -> bool {
+    !value.is_finite() || value < 0.5
+}
+
 pub(crate) fn format_numbers(
     values: &[f64],
     format: &str,

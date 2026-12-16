@@ -6,7 +6,10 @@
 //! - which attributes are declared `ID`, so XPath `id()` can find elements;
 //! - default and `#FIXED` attribute values, which must appear in the tree as
 //!   if they had been written on the element;
-//! - unparsed (`NDATA`) entities, for XSLT `unparsed-entity-uri()`.
+//! - unparsed (`NDATA`) entities, for XSLT `unparsed-entity-uri()`;
+//! - which elements have element-only content (`EMPTY` or a children model
+//!   without `#PCDATA`), so whitespace between their children can be left
+//!   out of the tree as element content whitespace (XML 1.0 §2.10, §3.2.1).
 //!
 //! [`Dtd::parse`] reads the DOCTYPE text and records those declarations. It
 //! never fetches anything. An external DTD subset (`SYSTEM`/`PUBLIC` on the
@@ -16,7 +19,7 @@
 //! replace references to them with nothing. Parameter entities are not
 //! supported and are rejected too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::parser::ParserLimits;
 use crate::TreeError;
@@ -114,6 +117,9 @@ pub struct Dtd {
     unparsed_entities: Vec<UnparsedEntity>,
     /// Element lexical QName -> its declared attributes, first declaration wins.
     attributes: HashMap<Box<str>, Vec<AttributeDecl>>,
+    /// Lexical QNames of elements declared `EMPTY` or with a children content
+    /// model (no `#PCDATA`).
+    element_content: HashSet<Box<str>>,
 }
 
 impl Dtd {
@@ -157,6 +163,15 @@ impl Dtd {
     #[must_use]
     pub fn unparsed_entity(&self, name: &str) -> Option<&UnparsedEntity> {
         self.unparsed_entities.iter().find(|e| &*e.name == name)
+    }
+
+    /// Whether the element with this lexical QName is declared with
+    /// element-only content: `EMPTY`, or a children content model that does
+    /// not allow `#PCDATA` (XML 1.0 §3.2). Whitespace between its children
+    /// is element content whitespace, not character data.
+    #[must_use]
+    pub fn has_element_content(&self, element: &str) -> bool {
+        self.element_content.contains(element)
     }
 
     /// The attributes declared for the element with this lexical QName.
@@ -212,7 +227,9 @@ impl Dtd {
                 self.entity_decl(c)?;
             } else if c.eat("<!ATTLIST") {
                 self.attlist_decl(c, limits)?;
-            } else if c.eat("<!ELEMENT") || c.eat("<!NOTATION") {
+            } else if c.eat("<!ELEMENT") {
+                self.element_decl(c)?;
+            } else if c.eat("<!NOTATION") {
                 c.skip_declaration()?;
             } else if c.peek() == Some('%') {
                 return Err(TreeError::UnsupportedDtd(
@@ -222,6 +239,22 @@ impl Dtd {
                 return Err(c.error("unexpected content in the internal DTD subset"));
             }
         }
+    }
+
+    /// Reads `<!ELEMENT name contentspec>` and records whether the content is
+    /// element-only. Only the first declaration of an element counts, as with
+    /// attributes; a second one is invalid XML and is otherwise ignored.
+    fn element_decl(&mut self, c: &mut Cursor<'_>) -> Result<(), TreeError> {
+        c.require_ws()?;
+        let name = c.name()?;
+        let start = c.pos;
+        c.skip_declaration()?;
+        let spec = c.s[start..c.pos - 1].trim();
+        let element_only = spec == "EMPTY" || (spec.starts_with('(') && !spec.contains("#PCDATA"));
+        if element_only && !self.element_content.contains(name) {
+            self.element_content.insert(name.into());
+        }
+        Ok(())
     }
 
     fn entity_decl(&mut self, c: &mut Cursor<'_>) -> Result<(), TreeError> {

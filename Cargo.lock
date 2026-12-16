@@ -25,6 +25,7 @@ name = "jits-xslt-cli"
 version = "0.1.0"
 dependencies = [
  "jits-xslt-core",
+ "jits-xslt-tree",
 ]
 
 [[package]]
