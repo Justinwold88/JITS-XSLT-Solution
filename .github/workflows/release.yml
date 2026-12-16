@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish built Python wheels and sdist to PyPI via Trusted Publisher"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -182,3 +188,26 @@ jobs:
         with:
           generate_release_notes: true
           files: release-artifacts/*
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publisher)
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    needs: [python-wheels, python-sdist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheels-*
+          path: dist/pypi
+          merge-multiple: true
+      - uses: actions/download-artifact@v7
+        with:
+          name: python-sdist
+          path: dist/pypi
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi/
