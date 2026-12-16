@@ -1,6 +1,6 @@
 //! Compile-time stylesheet loading, validation, and immutable rule IR.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use jits_xslt_tree::{Document, NodeId, NodeKind, XML_NAMESPACE_URI};
@@ -178,6 +178,10 @@ pub enum TemplateNode {
         local_name: String,
         /// In-scope namespace bindings on the stylesheet element.
         namespaces: Arc<HashMap<String, String>>,
+        /// Namespace nodes copied to the result element (XSLT 1.0 section
+        /// 7.1.1): the in-scope bindings, sorted by prefix, without the XSLT
+        /// namespace, excluded namespaces and extension namespaces.
+        result_namespaces: Vec<(String, String)>,
         /// Attribute sets named by `xsl:use-attribute-sets`.
         attribute_sets: Vec<ExpandedQName>,
         /// Compiled output attributes.
@@ -1601,6 +1605,7 @@ fn compile_element(
         let attributes =
             compile_attributes(document, node, local, false, inherited_forwards_compatible)?;
         let children = compile_children(document, node, inherited_forwards_compatible)?;
+        validate_empty_content(local, &children, inherited_forwards_compatible)?;
         if matches!(local, "apply-templates" | "for-each") {
             validate_sort_order(local, &children)?;
         }
@@ -1647,14 +1652,46 @@ fn compile_element(
         .map(|token| resolve_qname(document, node, token, "xsl:use-attribute-sets"))
         .collect::<Result<Vec<_>, _>>()?;
     let children = compile_children(document, node, forwards_compatible)?;
+    let result_namespaces = literal_result_namespaces(document, node);
     Ok(TemplateNode::LiteralElement {
         namespace,
         local_name,
         namespaces,
+        result_namespaces,
         attribute_sets,
         attributes,
         children,
     })
+}
+
+/// XSLT 1.0 gives `xsl:apply-imports` (section 5.6), `xsl:value-of` (7.6.1),
+/// `xsl:number` (7.7), `xsl:sort` (10) and `xsl:copy-of` (11.3) empty
+/// content, so a child element or text other than whitespace is an error.
+///
+/// In forwards-compatible mode only `xsl:copy-of` and `xsl:number` are
+/// checked, because later XSLT versions let the other three have content and
+/// a stylesheet written for them must still compile here.
+fn validate_empty_content(
+    local: &str,
+    children: &[TemplateNode],
+    forwards_compatible: bool,
+) -> Result<(), XsltError> {
+    let must_be_empty = if forwards_compatible {
+        matches!(local, "copy-of" | "number")
+    } else {
+        matches!(
+            local,
+            "apply-imports" | "value-of" | "copy-of" | "number" | "sort"
+        )
+    };
+    let has_content = children.iter().any(|child| {
+        !matches!(child, TemplateNode::Text(text)
+            if text.chars().all(|character| matches!(character, ' ' | '\t' | '\r' | '\n')))
+    });
+    if must_be_empty && has_content {
+        return Err(XsltError::Compile(format!("xsl:{local} must be empty")));
+    }
+    Ok(())
 }
 
 fn validate_sort_order(owner: &str, children: &[TemplateNode]) -> Result<(), XsltError> {
@@ -2139,6 +2176,53 @@ fn is_extension_element(document: &Document, node: NodeId, target_ns: &str) -> b
         current = document.parent(element);
     }
     false
+}
+
+/// XSLT 1.0 section 7.1.1: the namespace nodes a literal result element
+/// copies to the result. Every in-scope namespace is copied except the XSLT
+/// namespace and the namespaces that `exclude-result-prefixes` or
+/// `extension-element-prefixes` name on the `xsl:stylesheet` element, or that
+/// `xsl:exclude-result-prefixes` or `xsl:extension-element-prefixes` name on
+/// this literal result element or a literal result element around it.
+fn literal_result_namespaces(document: &Document, node: NodeId) -> Vec<(String, String)> {
+    let mut excluded = HashSet::from([XSLT_NAMESPACE_URI.to_owned()]);
+    let mut current = Some(node);
+    while let Some(element) = current {
+        if document.kind(element) == NodeKind::Element {
+            let is_stylesheet =
+                is_xsl(document, element, "stylesheet") || is_xsl(document, element, "transform");
+            let is_literal = document.namespace_uri(element) != Some(XSLT_NAMESPACE_URI);
+            if is_stylesheet || is_literal {
+                let bindings = namespace_bindings(document, element);
+                for name in ["exclude-result-prefixes", "extension-element-prefixes"] {
+                    let prefixes = if is_stylesheet {
+                        attribute(document, element, name)
+                    } else {
+                        xsl_attribute(document, element, name)
+                    };
+                    let Some(prefixes) = prefixes else {
+                        continue;
+                    };
+                    for token in prefixes
+                        .split([' ', '\t', '\r', '\n'])
+                        .filter(|token| !token.is_empty())
+                    {
+                        let prefix = if token == "#default" { "" } else { token };
+                        if let Some(uri) = bindings.get(prefix) {
+                            excluded.insert(uri.clone());
+                        }
+                    }
+                }
+            }
+        }
+        current = document.parent(element);
+    }
+    let mut copied: Vec<(String, String)> = namespace_bindings(document, node)
+        .into_iter()
+        .filter(|(prefix, uri)| prefix != "xml" && !uri.is_empty() && !excluded.contains(uri))
+        .collect();
+    copied.sort();
+    copied
 }
 
 fn literal_result_fcp(document: &Document, node: NodeId, inherited: bool) -> bool {

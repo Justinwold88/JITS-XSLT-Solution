@@ -347,7 +347,9 @@ fn namespace_alias_uses_the_result_prefix_even_when_it_is_declared_elsewhere() {
     let stylesheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
     assert_eq!(
         stylesheet.transform("<doc/>").unwrap(),
-        r#"<out><b:v xmlns:b="urn:real"/></out>"#
+        // `v` also copies its default namespace node, aliased to urn:real
+        // (XSLT 1.0 section 7.1.1).
+        r#"<out><b:v xmlns="urn:real" xmlns:b="urn:real"/></out>"#
     );
 }
 
@@ -384,7 +386,12 @@ fn namespace_alias_from_the_importing_stylesheet_wins() {
       <xsl:template match="/"><a:out/></xsl:template>
     </xsl:stylesheet>"#;
     let out = run_with_loader(xsl, "<doc/>", &loader).unwrap();
-    assert_eq!(out, r#"<high:out xmlns:high="urn:high"/>"#);
+    // `out` copies the stylesheet's namespace nodes (section 7.1.1): `a` is
+    // aliased to urn:high, and `high` and `other` are copied as they are.
+    assert_eq!(
+        out,
+        r#"<high:out xmlns:a="urn:high" xmlns:high="urn:high" xmlns:other="urn:other"/>"#
+    );
 }
 
 #[test]
@@ -402,7 +409,8 @@ fn namespace_alias_does_not_touch_xsl_element_or_copied_nodes() {
         stylesheet
             .transform(r#"<a:src xmlns:a="urn:alias"/>"#)
             .unwrap(),
-        r#"<wrap><a:made xmlns:a="urn:alias"/><a:src xmlns:a="urn:alias"/></wrap>"#
+        // `wrap` copies `a` (aliased to urn:real) and `r`, as libxslt does.
+        r#"<wrap xmlns:a="urn:real" xmlns:r="urn:real"><a:made xmlns:a="urn:alias"/><a:src xmlns:a="urn:alias"/></wrap>"#
     );
 }
 
