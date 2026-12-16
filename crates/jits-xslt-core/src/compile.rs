@@ -1612,6 +1612,29 @@ fn compile_element(
         });
     }
 
+    if namespace
+        .as_deref()
+        .is_some_and(|uri| is_extension_element(document, node, uri))
+    {
+        // XSLT 1.0 section 14.1: this engine implements no extension
+        // elements, so only the element's `xsl:fallback` children run. With
+        // none, instantiating it is an error, as for an unknown instruction.
+        let mut fallbacks = Vec::new();
+        for child in element_children(document, node) {
+            if is_xsl(document, child, "fallback") {
+                fallbacks.push(compile_children(
+                    document,
+                    child,
+                    inherited_forwards_compatible,
+                )?);
+            }
+        }
+        return Ok(TemplateNode::ForwardCompatibleUnknown {
+            local_name: document.local_name(node).to_owned(),
+            fallbacks,
+        });
+    }
+
     let local_name = document.local_name(node).to_owned();
     let forwards_compatible = literal_result_fcp(document, node, inherited_forwards_compatible);
     validate_literal_result_attributes(document, node, forwards_compatible)?;
@@ -2080,6 +2103,42 @@ fn version_is_forward_compatible(version: &str) -> bool {
         Ok(number) => number != 1.0,
         Err(_) => true,
     }
+}
+
+/// Returns whether `node`, an element outside the XSLT namespace, is an
+/// extension element (XSLT 1.0 section 14.1): its namespace `target_ns` is
+/// named by an `extension-element-prefixes` attribute on `node` or on one of
+/// its ancestors. The attribute is unprefixed on `xsl:stylesheet` and
+/// `xsl:transform`, and `xsl:extension-element-prefixes` on any other
+/// element. Each prefix is resolved against the namespaces in scope on the
+/// element that carries the attribute, with `#default` naming the default
+/// namespace.
+fn is_extension_element(document: &Document, node: NodeId, target_ns: &str) -> bool {
+    let mut current = Some(node);
+    while let Some(element) = current {
+        if document.kind(element) == NodeKind::Element {
+            let prefixes = if is_xsl(document, element, "stylesheet")
+                || is_xsl(document, element, "transform")
+            {
+                attribute(document, element, "extension-element-prefixes")
+            } else {
+                xsl_attribute(document, element, "extension-element-prefixes")
+            };
+            if let Some(prefixes) = prefixes {
+                let bindings = namespace_bindings(document, element);
+                let declared = prefixes
+                    .split([' ', '\t', '\r', '\n'])
+                    .filter(|token| !token.is_empty())
+                    .map(|token| if token == "#default" { "" } else { token })
+                    .any(|prefix| bindings.get(prefix).is_some_and(|uri| uri == target_ns));
+                if declared {
+                    return true;
+                }
+            }
+        }
+        current = document.parent(element);
+    }
+    false
 }
 
 fn literal_result_fcp(document: &Document, node: NodeId, inherited: bool) -> bool {

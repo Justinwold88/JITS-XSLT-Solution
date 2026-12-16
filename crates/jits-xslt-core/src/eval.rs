@@ -637,6 +637,9 @@ impl<'a> TransformContext<'a> {
             }
             "message" => self.instruction_message(attributes, children),
             "sort" => Ok(()),
+            // XSLT 1.0 section 15: an `xsl:fallback` inside an instruction the
+            // processor implements does nothing.
+            "fallback" => Ok(()),
             _ => Err(XsltError::Runtime(format!(
                 "instruction xsl:{local_name} is not implemented"
             ))),
