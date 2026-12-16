@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "JITS XSLT Toggle",
   "short_name": "JITS XSLT",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Memory-safe pure-Rust/WASM XSLT 1.0 toggle for Chrome and Edge (restores <?xml-stylesheet?> and XSLTProcessor).",
   "permissions": [
     "storage",
