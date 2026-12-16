@@ -120,6 +120,10 @@ pub struct TransformOptions<'a> {
     /// top-level `xsl:param` are ignored. A node-set value must be empty,
     /// because the caller cannot hold nodes of this transformation.
     pub params: BTreeMap<ExpandedQName, Value>,
+    /// Receives each `xsl:message`, serialized as an XML fragment with no XML
+    /// declaration, before the transformation goes on or, for
+    /// `terminate="yes"`, stops. `None` discards messages, as before.
+    pub message_handler: Option<&'a dyn Fn(&str)>,
 }
 
 impl Default for TransformOptions<'_> {
@@ -128,6 +132,7 @@ impl Default for TransformOptions<'_> {
             base_uri: None,
             loader: &NoopResourceLoader,
             params: BTreeMap::new(),
+            message_handler: None,
         }
     }
 }
@@ -138,6 +143,7 @@ impl fmt::Debug for TransformOptions<'_> {
             .field("base_uri", &self.base_uri)
             .field("loader", &format_args!("&dyn ResourceLoader"))
             .field("params", &self.params)
+            .field("message_handler", &self.message_handler.is_some())
             .finish()
     }
 }
@@ -160,6 +166,28 @@ impl<'a> TransformOptions<'a> {
     #[must_use]
     pub fn with_loader(mut self, loader: &'a dyn ResourceLoader) -> Self {
         self.loader = loader;
+        self
+    }
+
+    /// Sets the handler that receives each `xsl:message`.
+    ///
+    /// ```
+    /// use std::cell::RefCell;
+    /// use jits_xslt_core::{EngineConfig, Stylesheet, TransformOptions};
+    ///
+    /// let xsl = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/"><xsl:message><a>hi</a></xsl:message></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let stylesheet = Stylesheet::compile(xsl, &EngineConfig::secure_defaults()).unwrap();
+    /// let messages = RefCell::new(Vec::new());
+    /// let handler = |message: &str| messages.borrow_mut().push(message.to_owned());
+    /// let options = TransformOptions::new().with_message_handler(&handler);
+    /// stylesheet.transform_with_options("<doc/>", &options).unwrap();
+    /// assert_eq!(messages.into_inner(), ["<a>hi</a>"]);
+    /// ```
+    #[must_use]
+    pub fn with_message_handler(mut self, handler: &'a dyn Fn(&str)) -> Self {
+        self.message_handler = Some(handler);
         self
     }
 

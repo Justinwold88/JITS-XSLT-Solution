@@ -310,9 +310,12 @@ fn run(args: &[String]) -> Result<(String, bool), String> {
     let stylesheet = Stylesheet::compile_with_loader(&xsl, &config, loader, Some(&xsl_uri))
         .map_err(|err| err.to_string())?;
 
+    // Each xsl:message goes to standard error, as xsltproc writes it.
+    let emit_message = |message: &str| eprintln!("{message}");
     let mut options = TransformOptions::new()
         .with_base_uri(&xml_uri)
-        .with_loader(loader);
+        .with_loader(loader)
+        .with_message_handler(&emit_message);
     for (name, value) in &cli.string_params {
         options = options.with_string_param(name.as_str(), value.as_str());
     }

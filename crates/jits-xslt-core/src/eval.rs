@@ -16,8 +16,8 @@ use jits_xslt_xpath::{
 };
 
 use crate::compile::{
-    AttributeSetDefinition, DecimalFormat, GlobalBinding, KeyDefinition, SpaceNameTest, SpaceRule,
-    TemplateNode, TemplateRule,
+    AttributeSetDefinition, DecimalFormat, GlobalBinding, KeyDefinition, OutputMethod,
+    OutputProfile, SpaceNameTest, SpaceRule, TemplateNode, TemplateRule,
 };
 use crate::decimal::format_number as format_decimal_number;
 use crate::documents::{parse_xml_text, DocumentKey, TransformDocuments};
@@ -47,6 +47,7 @@ pub(crate) fn build_result_tree(
     let documents = TransformDocuments::new(source, options.base_uri);
     let budget = OutputBudget::new(config.max_output_bytes);
     let mut context = TransformContext::new(stylesheet, config, documents, budget, options.loader);
+    context.message_handler = options.message_handler;
     context.bind_top_level_params(options)?;
     context.dispatch(
         NodeRef::primary(NodeId::ROOT),
@@ -286,6 +287,8 @@ struct TransformContext<'a> {
     /// carry it, so the function parks it here and `evaluate` returns it in
     /// place of the XPath error that unwound the evaluation.
     function_error: RefCell<Option<XsltError>>,
+    /// Receives each `xsl:message`, from [`TransformOptions::message_handler`].
+    message_handler: Option<&'a dyn Fn(&str)>,
 }
 
 impl<'a> TransformContext<'a> {
@@ -319,6 +322,7 @@ impl<'a> TransformContext<'a> {
             key_cache: RefCell::new(KeyIndexCache::default()),
             module: 0,
             function_error: RefCell::new(None),
+            message_handler: None,
         }
     }
 
@@ -1123,15 +1127,27 @@ impl<'a> TransformContext<'a> {
     ) -> Result<(), XsltError> {
         let old_scope_count = self.scopes.len();
         self.scopes.push(HashMap::new());
-        let result = self.capture_fragment(children);
+        let result = self.capture_result_tree(children);
         self.scopes.truncate(old_scope_count);
-        let _message = result?.string_value(NodeId::ROOT);
+        let fragment = result?;
+        // XSLT leaves the message destination implementation-defined. The
+        // content is always instantiated, so expression and instruction
+        // errors are still observed, and goes to the caller's handler, if
+        // any, as an XML fragment, so element markup survives.
+        if let Some(handler) = self.message_handler {
+            let profile = OutputProfile {
+                method: Some(OutputMethod::Xml),
+                omit_xml_declaration: Some(true),
+                ..OutputProfile::default()
+            };
+            let serialized = serialize_string(&fragment, &profile, self.config.max_output_bytes)?;
+            handler(&serialized);
+        }
         if literal_attribute(attributes, "terminate").as_deref() == Some("yes") {
-            Err(XsltError::Terminated(_message))
+            Err(XsltError::Terminated(
+                fragment.document.string_value(NodeId::ROOT),
+            ))
         } else {
-            // XSLT leaves the message destination implementation-defined. There
-            // is no logging sink in this API, but instantiate its content so
-            // expression and instruction errors are still observed.
             Ok(())
         }
     }
@@ -1383,11 +1399,17 @@ impl<'a> TransformContext<'a> {
     }
 
     fn capture_fragment(&mut self, nodes: &[TemplateNode]) -> Result<Document, XsltError> {
+        Ok(self.capture_result_tree(nodes)?.document)
+    }
+
+    /// Instantiates `nodes` into a separate result tree, keeping the
+    /// `disable-output-escaping` marks a serializer needs.
+    fn capture_result_tree(&mut self, nodes: &[TemplateNode]) -> Result<ResultTree, XsltError> {
         let previous = std::mem::replace(&mut self.result, ResultBuilder::new(self.budget.clone()));
         let instantiated = self.instantiate_nodes(nodes);
         let fragment_builder = std::mem::replace(&mut self.result, previous);
         instantiated?;
-        Ok(fragment_builder.finish()?.document)
+        fragment_builder.finish()
     }
 
     fn attribute_value(
