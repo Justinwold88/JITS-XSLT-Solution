@@ -137,6 +137,72 @@ def render_xpath_section(xpath: dict | None, xpath_diff: dict | None) -> str:
     <p class="sub after-table">The cases use {coverage} of XPath 1.0.</p>{failure_html}{diff_html}"""
 
 
+
+SECURITY_POLICY_PATTERNS: list[tuple[str, str, str]] = [
+    (
+        "external dtd",
+        "External DTD loading blocked by default",
+        "ADR-0002 / ADR-0004 (XXE defense)",
+    ),
+    (
+        "external entity",
+        "External entity expansion blocked by default",
+        "ADR-0002 / ADR-0004 (XXE defense)",
+    ),
+    (
+        "parameter entity declarations are not supported",
+        "DTD parameter entities disallowed",
+        "ADR-0002 (bounded DTD defense)",
+    ),
+]
+
+
+def render_security_policy_section(conformance: dict) -> str:
+    """Summarize remaining W3C failures caused by intentional security policy refusals."""
+    esc = html.escape
+    by_reason = conformance.get("failure_clusters", {}).get("by_reason", [])
+    if not by_reason:
+        return ""
+
+    matched_rows = []
+    policy_total = 0
+    for entry in by_reason:
+        reason = str(entry.get("reason", ""))
+        count = int(entry.get("count", 0))
+        lower = reason.lower()
+        for needle, label, adr in SECURITY_POLICY_PATTERNS:
+            if needle in lower:
+                policy_total += count
+                matched_rows.append(
+                    f"<tr><td>{esc(label)}</td>"
+                    f"<td><code>{esc(reason)}</code></td>"
+                    f"<td>{esc(adr)}</td>"
+                    f'<td class="num"><strong>{count}</strong></td></tr>'
+                )
+                break
+
+    if policy_total == 0:
+        return ""
+
+    totals = conformance.get("totals", {})
+    passed = int(totals.get("passed", 0))
+    applicable = int(totals.get("applicable", 0))
+    adj_applicable = max(applicable - policy_total, 0)
+    adj_pct = (passed / adj_applicable) * 100.0 if adj_applicable > 0 else 0.0
+    rows_html = "\n".join(matched_rows)
+    return f"""
+    <h2>Intentional Security Policy Refusals</h2>
+    <p class="sub"><strong>{policy_total}</strong> of the {int(totals.get('failed', 0))} remaining failures are intentional security-policy refusals (external DTDs, external entities, and DTD parameter entities remain blocked even when <code>--allow-external-resources</code> is enabled for XSLT <code>document()</code>/<code>include</code>/<code>import</code>). Excluding these {policy_total} security-policy tests, conformance is <strong>{adj_pct:.2f}%</strong> ({passed} / {adj_applicable}).</p>
+    <table>
+      <thead>
+        <tr><th>Policy</th><th>Reported Reason</th><th>Decision</th><th>Tests</th></tr>
+      </thead>
+      <tbody>
+        {rows_html}
+      </tbody>
+    </table>"""
+
+
 def render_html(
     conformance: dict,
     differential: dict,
@@ -175,6 +241,7 @@ def render_html(
             f"<td><strong>{cpct}</strong></td></tr>"
         )
     cat_table = "\n".join(cat_rows) or '<tr><td colspan="6">No categories recorded yet.</td></tr>'
+    security_policy_section = render_security_policy_section(conformance)
     xpath_section = render_xpath_section(xpath, xpath_diff)
     xpath_links = ""
     if xpath is not None:
@@ -245,6 +312,7 @@ def render_html(
         {cat_table}
       </tbody>
     </table>
+{security_policy_section}
 {xpath_section}
 
     <footer>
