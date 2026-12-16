@@ -125,6 +125,9 @@ struct ParseState<'s> {
     /// the state before the document element: no default namespace.
     scopes: Vec<BTreeMap<String, String>>,
     depth: usize,
+    /// One entry per open element: whether its DTD declaration gives it
+    /// element-only content.
+    element_content: Vec<bool>,
     /// Bytes of text and attribute values added so far, and the cap.
     text_bytes: usize,
     text_budget: usize,
@@ -236,6 +239,7 @@ impl XmlRsParser {
             dtd: None,
             scopes: vec![BTreeMap::from([(String::new(), String::new())])],
             depth: 0,
+            element_content: Vec::new(),
             text_bytes: 0,
             text_budget,
             source,
@@ -272,9 +276,17 @@ impl XmlRsParser {
             } => self.handle_start_element(state, &name, &attributes, namespace)?,
             XmlEvent::EndElement { .. } => {
                 state.depth = state.depth.saturating_sub(1);
+                state.element_content.pop();
                 state.scopes.pop();
                 state.builder.end_element()?;
             }
+            // XML 1.0 §2.10: whitespace between the children of an element
+            // that the DTD declares with element-only content is element
+            // content whitespace, not character data, so it gets no text node.
+            // The reader reports whitespace as `Characters`, so check the text.
+            XmlEvent::Characters(text) | XmlEvent::Whitespace(text)
+                if state.element_content.last() == Some(&true)
+                    && text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) => {}
             XmlEvent::Characters(text) | XmlEvent::CData(text) | XmlEvent::Whitespace(text) => {
                 // Text only exists inside the document element.
                 if state.depth > 0 {
@@ -321,6 +333,11 @@ impl XmlRsParser {
             return Err(TreeError::LimitExceeded("max attributes per element"));
         }
         let element = lexical(name);
+        let element_content = state
+            .dtd
+            .as_ref()
+            .is_some_and(|dtd| dtd.has_element_content(&element));
+        state.element_content.push(element_content);
         state.builder.start_element(&element)?;
         declare_new_namespaces(state, &namespace)?;
         self.add_attributes(state, &element, attributes)?;
