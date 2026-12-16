@@ -22,7 +22,7 @@ use crate::decimal::format_number as format_decimal_number;
 use crate::documents::{parse_xml_text, DocumentKey, TransformDocuments};
 use crate::numbering::format_numbers;
 use crate::pattern::Pattern;
-use crate::result::{OutputBudget, ResultBuilder, ResultTree};
+use crate::result::{OutputBudget, ResultBuilder, ResultTree, SetAttribute};
 use crate::serialize::{serialize_bytes, serialize_string};
 use crate::sort::{compare_keys, CaseOrder, SortDataType, SortOrder, SortSettings, SortValue};
 use crate::{
@@ -541,11 +541,13 @@ impl<'a> TransformContext<'a> {
                                 namespace: attribute_namespace,
                                 local: attribute.local_name.clone(),
                             },
+                            None,
                             value,
                         ));
                     }
-                    self.result.start_element(
+                    self.result.start_element_with_hints(
                         name,
+                        None,
                         &aliased_namespaces,
                         output_attributes,
                         false,
@@ -855,8 +857,13 @@ impl<'a> TransformContext<'a> {
                 let source_namespaces = namespace_bindings(&document, node);
                 let set_names = self.attribute_set_names(attributes, namespaces)?;
                 let set_attributes = self.collect_attribute_sets(&set_names)?;
-                self.result
-                    .start_element(name, &source_namespaces, set_attributes, true)?;
+                self.result.start_element_with_hints(
+                    name,
+                    None,
+                    &source_namespaces,
+                    set_attributes,
+                    true,
+                )?;
                 let result = self.with_child_scope(children);
                 self.result.end_element()?;
                 result
@@ -917,11 +924,22 @@ impl<'a> TransformContext<'a> {
     ) -> Result<(), XsltError> {
         let raw_name = self.avt_attribute(attributes, "name", namespaces)?;
         let namespace = self.optional_avt_attribute(attributes, "namespace", namespaces)?;
-        let name = construct_name(&raw_name, namespace.as_deref(), namespaces, "xsl:element")?;
+        let constructed = construct_name(
+            &raw_name,
+            namespace.as_deref(),
+            namespaces,
+            "xsl:element",
+            false,
+        )?;
         let set_names = self.attribute_set_names(attributes, namespaces)?;
         let set_attributes = self.collect_attribute_sets(&set_names)?;
-        self.result
-            .start_element(name, namespaces, set_attributes, false)?;
+        self.result.start_element_with_hints(
+            constructed.name,
+            constructed.prefix_hint.as_deref(),
+            namespaces,
+            set_attributes,
+            false,
+        )?;
         let result = self.with_child_scope(children);
         self.result.end_element()?;
         result
@@ -943,7 +961,7 @@ impl<'a> TransformContext<'a> {
     fn collect_attribute_sets(
         &mut self,
         names: &[ExpandedQName],
-    ) -> Result<Vec<(ExpandedQName, String)>, XsltError> {
+    ) -> Result<Vec<SetAttribute>, XsltError> {
         let mut attributes = Vec::new();
         let mut active = Vec::new();
         for name in names {
@@ -956,7 +974,7 @@ impl<'a> TransformContext<'a> {
         &mut self,
         name: &ExpandedQName,
         active: &mut Vec<ExpandedQName>,
-        output: &mut Vec<(ExpandedQName, String)>,
+        output: &mut Vec<SetAttribute>,
     ) -> Result<(), XsltError> {
         if active.contains(name) {
             return Err(XsltError::Runtime(format!(
@@ -994,7 +1012,7 @@ impl<'a> TransformContext<'a> {
     fn append_attribute_set_body(
         &mut self,
         set: &AttributeSetDefinition,
-        output: &mut Vec<(ExpandedQName, String)>,
+        output: &mut Vec<SetAttribute>,
     ) -> Result<(), XsltError> {
         for node in &set.body {
             let TemplateNode::Instruction {
@@ -1011,14 +1029,19 @@ impl<'a> TransformContext<'a> {
             }
             let raw_name = self.avt_attribute(attributes, "name", namespaces)?;
             let namespace = self.optional_avt_attribute(attributes, "namespace", namespaces)?;
-            let expanded =
-                construct_name(&raw_name, namespace.as_deref(), namespaces, "xsl:attribute")?;
+            let constructed = construct_name(
+                &raw_name,
+                namespace.as_deref(),
+                namespaces,
+                "xsl:attribute",
+                true,
+            )?;
             let previous_scope_count = self.scopes.len();
             self.scopes.push(HashMap::new());
             let fragment = self.capture_fragment(children);
             self.scopes.truncate(previous_scope_count);
             let value = fragment?.string_value(NodeId::ROOT);
-            output.push((expanded, value));
+            output.push((constructed.name, constructed.prefix_hint, value));
         }
         Ok(())
     }
@@ -1031,13 +1054,24 @@ impl<'a> TransformContext<'a> {
     ) -> Result<(), XsltError> {
         let raw_name = self.avt_attribute(attributes, "name", namespaces)?;
         let namespace = self.optional_avt_attribute(attributes, "namespace", namespaces)?;
-        let name = construct_name(&raw_name, namespace.as_deref(), namespaces, "xsl:attribute")?;
+        let constructed = construct_name(
+            &raw_name,
+            namespace.as_deref(),
+            namespaces,
+            "xsl:attribute",
+            true,
+        )?;
         let old_scope_count = self.scopes.len();
         self.scopes.push(HashMap::new());
         let result = self.capture_fragment(children);
         self.scopes.truncate(old_scope_count);
         let text = result?.string_value(NodeId::ROOT);
-        self.result.attribute_expanded(name, namespaces, text)
+        self.result.attribute_expanded(
+            constructed.name,
+            constructed.prefix_hint.as_deref(),
+            namespaces,
+            text,
+        )
     }
 
     fn instruction_comment(&mut self, children: &[TemplateNode]) -> Result<(), XsltError> {
@@ -2411,20 +2445,105 @@ fn resolve_qname(
     }
 }
 
+/// A computed `xsl:element` / `xsl:attribute` name: the expanded name plus
+/// the prefix written in the `name` attribute, which the result builder tries
+/// first when it picks a prefix for the output. `Some("")` records that the
+/// name was written without a prefix; `None` means no hint applies (the name
+/// is in no namespace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConstructedName {
+    name: ExpandedQName,
+    prefix_hint: Option<String>,
+}
+
+/// Splits a lexical QName into an optional prefix and a local part, checking
+/// that each part is an NCName. No namespace lookup happens here.
+fn split_lexical_qname<'a>(
+    value: &'a str,
+    description: &str,
+) -> Result<(Option<&'a str>, &'a str), XsltError> {
+    let mut parts = value.split(':');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    let valid_name = |name: &str| {
+        let mut chars = name.chars();
+        matches!(chars.next(), Some(ch) if ch == '_' || ch.is_alphabetic())
+            && chars.all(|ch| ch == '_' || ch == '-' || ch == '.' || ch.is_alphanumeric())
+    };
+    if !valid_name(first) || second.is_some_and(|part| !valid_name(part)) || parts.next().is_some()
+    {
+        return Err(XsltError::Runtime(format!(
+            "invalid QName `{value}` for {description}"
+        )));
+    }
+    Ok(match second {
+        Some(local) => (Some(first), local),
+        None => (None, first),
+    })
+}
+
+/// Computes the name of an `xsl:element` or `xsl:attribute` (XSLT 1.0
+/// sections 7.1.2 and 7.1.3).
+///
+/// With a `namespace` attribute, the prefix of `name` need not be bound, so
+/// the QName is only checked lexically. Without one, a prefix must be bound in
+/// the instruction's scope; an unprefixed element name takes the default
+/// namespace, and an unprefixed attribute name never does.
 fn construct_name(
     value: &str,
     namespace: Option<&str>,
     namespaces: &HashMap<String, String>,
     description: &str,
-) -> Result<ExpandedQName, XsltError> {
-    let resolved = resolve_qname(value, namespaces, description)?;
+    is_attribute: bool,
+) -> Result<ConstructedName, XsltError> {
+    let (prefix, local) = split_lexical_qname(value, description)?;
     if let Some(namespace) = namespace {
-        if namespace.is_empty() {
-            return Ok(ExpandedQName::local(resolved.local));
+        match prefix {
+            Some("xmlns") => {
+                return Err(XsltError::Runtime(format!(
+                    "the reserved prefix `xmlns` cannot be used in QName `{value}` for {description}"
+                )));
+            }
+            Some("xml") if namespace != XML_NAMESPACE_URI => {
+                return Err(XsltError::Runtime(format!(
+                    "the prefix `xml` in QName `{value}` for {description} must use the XML namespace"
+                )));
+            }
+            _ => {}
         }
-        return Ok(ExpandedQName::with_namespace(namespace, resolved.local));
+        if namespace.is_empty() {
+            return Ok(ConstructedName {
+                name: ExpandedQName::local(local),
+                prefix_hint: None,
+            });
+        }
+        return Ok(ConstructedName {
+            name: ExpandedQName::with_namespace(namespace, local),
+            prefix_hint: Some(prefix.unwrap_or_default().to_owned()),
+        });
     }
-    Ok(resolved)
+    if let Some(prefix) = prefix {
+        let name = resolve_qname(value, namespaces, description)?;
+        return Ok(ConstructedName {
+            name,
+            prefix_hint: Some(prefix.to_owned()),
+        });
+    }
+    let default_namespace = if is_attribute {
+        None
+    } else {
+        namespaces.get("").filter(|uri| !uri.is_empty())
+    };
+    Ok(match default_namespace {
+        Some(uri) => ConstructedName {
+            name: ExpandedQName::with_namespace(uri.clone(), local),
+            prefix_hint: Some(String::new()),
+        },
+        None => ConstructedName {
+            name: ExpandedQName::local(local),
+            prefix_hint: None,
+        },
+    })
 }
 
 fn parse_lexical_qname(

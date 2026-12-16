@@ -47,6 +47,10 @@ struct BufferedAttribute {
     value: String,
 }
 
+/// An attribute from an `xsl:attribute-set`: its expanded name, the prefix
+/// written in its `name` attribute (if any), and its value.
+pub(crate) type SetAttribute = (ExpandedQName, Option<String>, String);
+
 /// Builds a result tree while buffering pending attributes and namespaces.
 #[derive(Debug)]
 pub(crate) struct ResultBuilder {
@@ -90,6 +94,29 @@ impl ResultBuilder {
         attributes: impl IntoIterator<Item = (ExpandedQName, String)>,
         preserve_namespaces: bool,
     ) -> Result<(), XsltError> {
+        self.start_element_with_hints(
+            name,
+            None,
+            preferred_namespaces,
+            attributes
+                .into_iter()
+                .map(|(name, value)| (name, None, value)),
+            preserve_namespaces,
+        )
+    }
+
+    /// Starts an element like [`Self::start_element`], but tries
+    /// `prefix_hint` (the prefix written in an `xsl:element` name, `""` when
+    /// it was written unprefixed) and each attribute's own hint before
+    /// falling back to other prefixes. A `None` hint keeps the old choice.
+    pub(crate) fn start_element_with_hints(
+        &mut self,
+        name: ExpandedQName,
+        prefix_hint: Option<&str>,
+        preferred_namespaces: &HashMap<String, String>,
+        attributes: impl IntoIterator<Item = SetAttribute>,
+        preserve_namespaces: bool,
+    ) -> Result<(), XsltError> {
         self.flush_pending_start()?;
         self.flush_text()?;
 
@@ -107,6 +134,7 @@ impl ResultBuilder {
         let element_name = Self::fixup_name(
             &mut self.generated_prefix,
             &name,
+            prefix_hint,
             preferred_namespaces,
             false,
             &mut scope,
@@ -122,10 +150,11 @@ impl ResultBuilder {
         self.pending_namespaces = declarations;
         self.pending_start = true;
 
-        for (attribute_name, value) in attributes {
+        for (attribute_name, attribute_hint, value) in attributes {
             let lexical_name = Self::fixup_name(
                 &mut self.generated_prefix,
                 &attribute_name,
+                attribute_hint.as_deref(),
                 preferred_namespaces,
                 true,
                 self.namespace_stack
@@ -167,9 +196,12 @@ impl ResultBuilder {
         Ok(())
     }
 
+    /// Adds a computed attribute, trying `prefix_hint` (the prefix written in
+    /// an `xsl:attribute` name) first when it picks the output prefix.
     pub(crate) fn attribute_expanded(
         &mut self,
         name: ExpandedQName,
+        prefix_hint: Option<&str>,
         preferred_namespaces: &HashMap<String, String>,
         value: String,
     ) -> Result<(), XsltError> {
@@ -179,6 +211,7 @@ impl ResultBuilder {
         let lexical_name = Self::fixup_name(
             &mut self.generated_prefix,
             &name,
+            prefix_hint,
             preferred_namespaces,
             true,
             self.namespace_stack
@@ -360,6 +393,7 @@ impl ResultBuilder {
     fn fixup_name(
         generated_prefix: &mut usize,
         name: &ExpandedQName,
+        prefix_hint: Option<&str>,
         preferred: &HashMap<String, String>,
         attribute: bool,
         scope: &mut HashMap<String, String>,
@@ -375,10 +409,42 @@ impl ResultBuilder {
             return Ok(format!("xml:{}", name.local));
         }
 
+        // 1. The prefix written in the instruction's `name`, when it can be
+        //    bound here without changing a binding the element already uses.
+        if let Some(hint) = prefix_hint.filter(|hint| usable_hint(hint)) {
+            let declared_here = declarations.get(hint).map(String::as_str);
+            let usable = if attribute {
+                scope.get(hint).map_or(true, |uri| uri == namespace)
+            } else {
+                // A child element may shadow an outer binding of the prefix,
+                // but not one declared on this same element.
+                declared_here.map_or(true, |uri| uri == namespace)
+            };
+            if usable {
+                bind_namespace(hint, namespace, scope, declarations);
+                return Ok(format!("{hint}:{}", name.local));
+            }
+        }
+
+        // 2. An element name written without a prefix (hint `Some("")`) takes
+        //    the default namespace, unless this element already declares a
+        //    different default.
+        if prefix_hint == Some("")
+            && !attribute
+            && declarations.get("").map_or(true, |uri| uri == namespace)
+        {
+            bind_namespace("", namespace, scope, declarations);
+            return Ok(name.local.clone());
+        }
+
+        // 3. Otherwise reuse a stylesheet or in-scope prefix for the URI, or
+        //    generate one. An attribute never takes a prefix that the element
+        //    already binds to a different URI.
         let mut preferred_prefixes = preferred
             .iter()
             .filter(|(_, uri)| uri.as_str() == namespace)
             .map(|(prefix, _)| prefix.as_str())
+            .filter(|prefix| !attribute || scope.get(*prefix).map_or(true, |uri| uri == namespace))
             .collect::<Vec<_>>();
         preferred_prefixes.sort_unstable();
         let candidate = if !attribute && preferred.get("").is_some_and(|uri| uri == namespace) {
@@ -416,6 +482,13 @@ impl ResultBuilder {
             Ok(format!("{prefix}:{}", name.local))
         }
     }
+}
+
+/// Whether a prefix from an instruction's `name` may be declared in the
+/// result: not empty and not one of the reserved `xml` / `xmlns` prefixes
+/// (an `xml`-prefixed name in the XML namespace is handled before this).
+fn usable_hint(prefix: &str) -> bool {
+    !prefix.is_empty() && prefix != "xml" && prefix != "xmlns"
 }
 
 fn bind_namespace(
