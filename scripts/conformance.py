@@ -42,7 +42,23 @@ _POST10_SYNTAX_RES = [
     ("XPath 2.0 wildcard (*:name)", re.compile(r"\*:[A-Za-z_]")),
     ("XSLT 2.0 instruction (xsl:namespace)", re.compile(r"<xsl:namespace\b")),
     ("XPath 2.0 instance of operator", re.compile(r"\binstance\s+of\b")),
+    ("XPath 3.0 EQName (Q{...})", re.compile(r"\bQ\{[^}]*\}[A-Za-z_]")),
 ]
+_XPATH_ATTR_RE = re.compile(
+    r"\b(?:select|test|use|value|match)\s*=\s*(?:'([^']*)'|\"([^\"]*)\")"
+)
+_INNER_STR_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_POST10_XPATH_RES = [
+    (
+        "XPath 2.0 scientific-notation literal",
+        re.compile(r"(?<![A-Za-z0-9_.-])(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+(?![A-Za-z0-9_.-])"),
+    ),
+    (
+        "XPath 2.0 function (doc/doc-available)",
+        re.compile(r"(?<![A-Za-z0-9_:-])\bdoc(?:-available)?\s*\("),
+    ),
+]
+
 
 def _stylesheet_version_skip(xsl_path: Path, ts_name: str) -> str | None:
     if ts_name == "version":
@@ -56,6 +72,12 @@ def _stylesheet_version_skip(xsl_path: Path, ts_name: str) -> str | None:
     for label, rx in _POST10_SYNTAX_RES:
         if rx.search(body):
             return label
+    for m in _XPATH_ATTR_RE.finditer(body):
+        expr = m.group(1) if m.group(1) is not None else m.group(2)
+        stripped = _INNER_STR_RE.sub(" ", expr)
+        for label, rx in _POST10_XPATH_RES:
+            if rx.search(stripped):
+                return label
     return None
 
 _POST_10_FEATURES = frozenset(
@@ -305,6 +327,27 @@ def evaluate_assertion(
 
     if tag == "assert":
         return _evaluate_xpath1_assert(assertion.text or "", stdout)
+
+    if tag == "assert-message":
+        children = list(assertion)
+        if not children:
+            return False, "empty assert-message assertion"
+        messages = [line for line in stderr.splitlines() if line.strip()]
+        if not messages:
+            return False, "expected xsl:message output on stderr"
+        candidates = messages + ([stderr.strip()] if len(messages) > 1 else [])
+        last_reason = "message assertion failed"
+        for msg in candidates:
+            all_ok = True
+            for child in children:
+                ok, reason = evaluate_assertion(child, 0, msg, "", test_set_dir)
+                if not ok:
+                    all_ok = False
+                    last_reason = reason
+                    break
+            if all_ok:
+                return True, ""
+        return False, last_reason
 
     if tag == "assert-serialization":
         expected_text = ""
