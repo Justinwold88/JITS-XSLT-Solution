@@ -42,7 +42,8 @@ fn fallback_inside_known_instruction_is_a_no_op() {
 #[test]
 fn fallback_inside_literal_result_element_is_a_no_op() {
     let output = run("", r#"<out>a<xsl:fallback>X</xsl:fallback>b</out>"#);
-    assert_eq!(output, "<out>ab</out>");
+    // The stylesheet's `ext` namespace is copied onto `out` (section 7.1.1).
+    assert_eq!(output, format!(r#"<out xmlns:ext="{EXT_NS}">ab</out>"#));
 }
 
 /// An element whose prefix the stylesheet names in
@@ -87,7 +88,9 @@ fn hash_default_names_the_default_namespace() {
             r##"<out><thing xmlns="{EXT_NS}" xsl:extension-element-prefixes="#default"><xsl:fallback>F</xsl:fallback></thing></out>"##
         ),
     );
-    assert_eq!(output, "<out>F</out>");
+    // `out` is outside the `#default` declaration, so it still copies the
+    // stylesheet's `ext` namespace (section 7.1.1).
+    assert_eq!(output, format!(r#"<out xmlns:ext="{EXT_NS}">F</out>"#));
 }
 
 /// Without `extension-element-prefixes`, an element in another namespace is
@@ -100,7 +103,7 @@ fn undeclared_namespace_stays_literal() {
     );
     assert_eq!(
         output,
-        format!(r#"<out><ext:thing xmlns:ext="{EXT_NS}">kept</ext:thing></out>"#)
+        format!(r#"<out xmlns:ext="{EXT_NS}"><ext:thing>kept</ext:thing></out>"#)
     );
 }
 

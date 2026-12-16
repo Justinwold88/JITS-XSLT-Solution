@@ -518,6 +518,7 @@ impl<'a> TransformContext<'a> {
                     namespace,
                     local_name,
                     namespaces,
+                    result_namespaces,
                     attribute_sets,
                     attributes,
                     children,
@@ -549,10 +550,15 @@ impl<'a> TransformContext<'a> {
                             value,
                         ));
                     }
-                    self.result.start_element_with_hints(
+                    // XSLT 1.0 section 7.1.1: the element also gets the
+                    // stylesheet's namespace nodes, with an aliased namespace
+                    // replaced by its result namespace.
+                    let copied = self.alias_copied_namespaces(result_namespaces);
+                    self.result.start_element_with_namespaces(
                         name,
                         None,
                         &aliased_namespaces,
+                        &copied,
                         output_attributes,
                         false,
                     )?;
@@ -582,6 +588,23 @@ impl<'a> TransformContext<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Applies `xsl:namespace-alias` to the namespace nodes a literal result
+    /// element copies. A namespace aliased to no namespace is dropped.
+    fn alias_copied_namespaces(&self, namespaces: &[(String, String)]) -> Vec<(String, String)> {
+        namespaces
+            .iter()
+            .filter_map(|(prefix, uri)| {
+                match self.stylesheet.namespace_aliases.get(&Some(uri.clone())) {
+                    Some(alias) => alias
+                        .result_namespace
+                        .clone()
+                        .map(|result| (prefix.clone(), result)),
+                    None => Some((prefix.clone(), uri.clone())),
+                }
+            })
+            .collect()
     }
 
     /// Applies `xsl:namespace-alias` to a literal result node's namespace.
@@ -1093,7 +1116,7 @@ impl<'a> TransformContext<'a> {
         self.scopes.push(HashMap::new());
         let result = self.capture_fragment(children);
         self.scopes.truncate(old_scope_count);
-        let text = result?.string_value(NodeId::ROOT).replace("--", "- -");
+        let text = comment_text(&result?.string_value(NodeId::ROOT));
         self.result.comment(&text)
     }
 
@@ -2903,6 +2926,21 @@ fn namespace_bindings(document: &Document, node: NodeId) -> HashMap<String, Stri
             )
         })
         .collect()
+}
+
+/// XSLT 1.0 section 7.4: a space goes after every `-` that is followed by
+/// another `-` or that ends the comment, so the text can never hold `--` or
+/// end with `-`. `---` becomes `- - -`, and `a-` becomes `a- `.
+fn comment_text(text: &str) -> String {
+    let mut fixed = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        fixed.push(character);
+        if character == '-' && matches!(characters.peek(), None | Some('-')) {
+            fixed.push(' ');
+        }
+    }
+    fixed
 }
 
 #[cfg(test)]

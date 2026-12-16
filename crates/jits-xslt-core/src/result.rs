@@ -117,11 +117,40 @@ impl ResultBuilder {
         attributes: impl IntoIterator<Item = SetAttribute>,
         preserve_namespaces: bool,
     ) -> Result<(), XsltError> {
+        self.start_element_with_namespaces(
+            name,
+            prefix_hint,
+            preferred_namespaces,
+            &[],
+            attributes,
+            preserve_namespaces,
+        )
+    }
+
+    /// Starts an element like [`Self::start_element_with_hints`], and first
+    /// gives it the namespace nodes in `copied`, as a literal result element
+    /// copies its stylesheet namespaces (XSLT 1.0 section 7.1.1). A binding
+    /// already in scope with the same URI is not declared again.
+    pub(crate) fn start_element_with_namespaces(
+        &mut self,
+        name: ExpandedQName,
+        prefix_hint: Option<&str>,
+        preferred_namespaces: &HashMap<String, String>,
+        copied: &[(String, String)],
+        attributes: impl IntoIterator<Item = SetAttribute>,
+        preserve_namespaces: bool,
+    ) -> Result<(), XsltError> {
         self.flush_pending_start()?;
         self.flush_text()?;
 
         let mut scope = self.namespace_stack.last().cloned().unwrap_or_default();
         let mut declarations = BTreeMap::new();
+        for (prefix, uri) in copied {
+            if prefix == "xml" || uri.is_empty() {
+                continue;
+            }
+            bind_namespace(prefix, uri, &mut scope, &mut declarations);
+        }
         if preserve_namespaces {
             for (prefix, uri) in preferred_namespaces {
                 if prefix == "xml" {
