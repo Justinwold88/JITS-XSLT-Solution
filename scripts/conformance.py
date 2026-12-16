@@ -366,6 +366,11 @@ def is_xslt10_applicable(test_case: ET.Element, test_set: ET.Element) -> tuple[b
             satisfied = feat.attrib.get("satisfied", "true")
             if satisfied == "true" and fname in _POST_10_FEATURES:
                 return False, f"optional/post-1.0 feature: {fname}"
+        for omm in deps.findall("t:on-multiple-match", W3C_NS):
+            val = omm.attrib.get("value", "")
+            satisfied = omm.attrib.get("satisfied", "true")
+            if satisfied == "true" and val == "error":
+                return False, "on-multiple-match=error (XSLT 1.0 recovery mode)"
 
     if not spec_values:
         return True, ""
