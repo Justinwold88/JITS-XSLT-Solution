@@ -2,7 +2,7 @@
 
 **Justin Time Software XSLT Solution** — a memory-safe, zero-C **XSLT 1.0** and **XPath 1.0** engine written in pure Rust.
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license) [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-v1.0.0-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/jits-xslt-toggle/obnaeoncppfdcjedeeolfechgkcakgmh)
 [![Safety: forbid(unsafe_code)](https://img.shields.io/badge/unsafe-forbidden%20in%20core-brightgreen.svg)](docs/ARCHITECTURE.md)
 [![W3C XSLT 1.0: 95.49%](https://img.shields.io/badge/W3C%20XSLT%201.0-95.49%25%20%28Phase%205%29-brightgreen.svg)](https://justinwold88.github.io/JITS-XSLT-Solution/)
 [![Live Playground](https://img.shields.io/badge/WASM-Live%20Playground-blue.svg)](https://justinwold88.github.io/JITS-XSLT-Solution/playground.html)
@@ -111,6 +111,10 @@ assert_eq!(value.to_string(&doc), "two");
 ```
 
 ### Chrome / Microsoft Edge MV3 Extension (`extensions/chromium/`)
+
+- **Microsoft Edge:** Install [JITS XSLT Toggle from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/jits-xslt-toggle/obnaeoncppfdcjedeeolfechgkcakgmh)
+- **Google Chrome:** Submitted to the Chrome Web Store (pending review; manual MV3 ZIP available on the [v1.0.0 release](https://github.com/Justinwold88/JITS-XSLT-Solution/releases/tag/v1.0.0))
+
 
 ```bash
 ./scripts/build_extension_wasm.sh
