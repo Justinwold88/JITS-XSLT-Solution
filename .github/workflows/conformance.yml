@@ -28,7 +28,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install xsltproc and binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y xsltproc binaryen
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install the pinned lxml for the libxml2 XPath comparison
